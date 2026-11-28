@@ -1,0 +1,54 @@
+{
+  "workspace": "~/.config/herdr-lead/workspace",
+  "agents": {
+    "agy": {
+      "name": "Lead · Antigravity",
+      "cmd": "agy",
+      "args": ["--add-dir", "{target_dir}"],
+      "icon": "icons/shell.svg",
+      "tint": true
+    },
+    "codex": {
+      "name": "Lead · Codex",
+      "cmd": "codex",
+      "args": ["--no-daemon", "--add-dir", "{target_dir}"],
+      "icon": "icons/shell.svg",
+      "tint": true
+    },
+    "claude": {
+      "name": "Lead · Claude",
+      "cmd": "claude",
+      "args": ["--add-dir", "{target_dir}"],
+      "icon": "icons/shell.svg",
+      "tint": true
+    },
+    "hermes": {
+      "name": "Lead · Hermes",
+      "cmd": "hermes",
+      "args": [],
+      "icon": "icons/shell.svg",
+      "tint": true
+    },
+    "opencode": {
+      "name": "Lead · OpenCode",
+      "cmd": "opencode",
+      "args": [],
+      "icon": "icons/shell.svg",
+      "tint": true
+    },
+    "cursor": {
+      "name": "Lead · Cursor",
+      "cmd": "cursor-agent",
+      "args": [],
+      "icon": "icons/shell.svg",
+      "tint": true
+    },
+    "qodercli": {
+      "name": "Lead · Qoder",
+      "cmd": "qodercli",
+      "args": [],
+      "icon": "icons/shell.svg",
+      "tint": true
+    }
+  }
+}

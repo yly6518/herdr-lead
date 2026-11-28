@@ -1,0 +1,41 @@
+# OS and editor files
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+
+# Environment and credentials
+.env
+.env.*
+!.env.example
+*token*
+*cookie*
+*secret*
+*credential*
+*.pem
+*.key
+*.p12
+*.pfx
+*auth*.json
+
+# Databases, logs, and backups
+*.db
+*.sqlite
+*.sqlite3
+*.log
+logs/
+*.bak
+*.backup
+*.orig
+*.tmp
+
+# Dependencies and build artifacts
+node_modules/
+dist/
+build/
+out/
+coverage/
+.cache/
+*.tgz
+*.tar.gz
+*.zip
