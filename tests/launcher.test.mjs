@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { expandHome, interpolate, loadAgentsConfig } from "../src/config.mjs";
-import { launchLead, resolveLaunchSpec } from "../src/launcher.mjs";
+import { buildModelEffortArgs, launchLead, resolveLaunchSpec } from "../src/launcher.mjs";
 
 const repoRoot = fileURLToPath(new URL("../", import.meta.url));
 
@@ -181,4 +181,58 @@ test("CLI invokes a configured agent with Lead cwd and propagates its exit code"
   const result = run("local");
   assert.equal(result.status, 17, result.stderr);
   assert.deepEqual(JSON.parse(result.stdout), [workspace, "lead", cwd]);
+});
+
+test("model and effort are translated by CLI family and preserve trailing overrides", (t) => {
+  const { homeDir, configDir } = temporaryHome(t);
+  writeFileSync(join(configDir, "agents.json"), JSON.stringify({
+    agents: {
+      codex: { model: "team-model", effort: "max" },
+      agy: { model: "standard", effort: "low" },
+      claude: { model: "preferred", effort: "high" },
+    },
+  }));
+  const config = loadAgentsConfig({ repoRoot, homeDir });
+  const argsFor = (agentKey, extraArgs = []) => resolveLaunchSpec({
+    config, agentKey, homeDir, targetDir: "~/target", extraArgs,
+  }).args;
+  const target = join(homeDir, "target");
+  assert.deepEqual(argsFor("codex", ["-m", "one-off"]), [
+    "--no-daemon", "-m", "team-model", "-c", 'model_reasoning_effort="max"',
+    "--add-dir", target, "-m", "one-off",
+  ]);
+  assert.deepEqual(argsFor("agy"), ["--model", "standard", "--effort", "low", "--add-dir", target]);
+  assert.deepEqual(argsFor("claude"), ["--model", "preferred", "--effort", "high", "--add-dir", target]);
+  assert.throws(() => argsFor("agy", ["--agent=custom"]), /does not accept --agent/);
+
+  assert.deepEqual(buildModelEffortArgs("/bin/CoDeX.ExE", {
+    model: "other", args: ["--no-daemon", "--no-daemon", "--foo"],
+  }), ["--no-daemon", "-m", "other", "--foo"]);
+  assert.deepEqual(buildModelEffortArgs("/bin/CLAUDE.EXE", { effort: "medium" }), ["--effort", "medium"]);
+  assert.throws(() => buildModelEffortArgs("/bin/AGY.EXE", { args: ["--agent"] }), /does not accept --agent/);
+  assert.throws(() => buildModelEffortArgs("hermes", { model: "other" }), /CLI-specific flags in args/);
+  assert.deepEqual(buildModelEffortArgs("hermes", { args: ["--native-model", "other"] }), [
+    "--native-model", "other",
+  ]);
+});
+
+test("agent model and effort can inherit or clear and reject malformed overrides", (t) => {
+  const { root, homeDir, configDir } = temporaryHome(t);
+  const bundled = loadAgentsConfig({ repoRoot, homeDir });
+  bundled.agents.codex.model = "bundled";
+  bundled.agents.codex.effort = "high";
+  writeFileSync(join(root, "agents.json"), JSON.stringify(bundled));
+  const override = join(configDir, "agents.json");
+  writeFileSync(override, JSON.stringify({ agents: { codex: { model: null } } }));
+  const merged = loadAgentsConfig({ repoRoot: root, homeDir });
+  assert.equal(merged.agents.codex.model, undefined);
+  assert.equal(merged.agents.codex.effort, "high");
+  writeFileSync(override, JSON.stringify({ agents: { codex: { effort: null } } }));
+  const cleared = loadAgentsConfig({ repoRoot: root, homeDir });
+  assert.equal(cleared.agents.codex.model, "bundled");
+  assert.equal(cleared.agents.codex.effort, undefined);
+  writeFileSync(override, JSON.stringify({ agents: { codex: { effort: "very high" } } }));
+  assert.throws(() => loadAgentsConfig({ repoRoot: root, homeDir }), /agents\.codex\.effort.*without whitespace/);
+  writeFileSync(override, JSON.stringify({ agents: { codex: { model: " " } } }));
+  assert.throws(() => loadAgentsConfig({ repoRoot: root, homeDir }), /agents\.codex\.model must be a nonempty string/);
 });

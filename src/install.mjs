@@ -5,7 +5,7 @@ import {
 } from "node:fs";
 import { homedir } from "node:os";
 import { basename, delimiter, dirname, extname, isAbsolute, join, resolve } from "node:path";
-import { expandHome, isRecord, loadAgentsConfig, readJson } from "./config.mjs";
+import { expandHome, isRecord, loadAgentsConfig, loadWorkersConfig, readJson } from "./config.mjs";
 
 export function isCommandInstalled(cmd, pathEnv = process.env.PATH ?? "") {
   if (!cmd) return false;
@@ -35,6 +35,7 @@ function installPaths({
   return {
     workspace: join(configDir, "workspace"),
     config: join(configDir, "agents.json"),
+    workers: join(configDir, "workers.json"),
     keys: join(configDir, "installed-keys.json"),
     link: resolve(expandHome(binDir, homeDir), "herdr-lead"),
     programs: resolve(expandHome(herdrAppHome, homeDir), "programs.json"),
@@ -204,11 +205,13 @@ export function installLead({
     homeDir,
     userConfigPath: force ? null : paths.config,
   });
+  loadWorkersConfig({ repoRoot: root, homeDir, userConfigPath: null });
   const selected = selectedAgents(config.agents, agentsFilter, installedOnly, pathEnv);
   const plan = [];
   planWorkspace(plan, join(root, "workspace"), paths.workspace, force);
   planDirectory(plan, join(paths.workspace, "skills", "herdr-orchestrate"));
   planCopy(plan, join(root, "agents.json"), paths.config, force);
+  planCopy(plan, join(root, "workers.json"), paths.workers, force);
   planLink(plan, join(root, "bin", "herdr-lead.mjs"), paths.link, force);
 
   const document = readPrograms(paths.programs);

@@ -2,6 +2,8 @@ import { readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 
+export const WORKER_PLACEMENTS = Object.freeze(["pane", "tab", "peek"]);
+
 export function expandHome(path, homeDir = homedir()) {
   if (path === "~") return homeDir;
   if (path.startsWith("~/") || (process.platform === "win32" && path.startsWith("~\\"))) {
@@ -38,8 +40,36 @@ function isNonemptyString(value) {
   return isArgument(value) && value.trim().length > 0;
 }
 
-function validateConfig(config, source) {
-  if (!isRecord(config)) throw new Error(source + " must contain a JSON object");
+export function validateModelEffort({ model, effort }, label) {
+  if (model !== undefined && !isNonemptyString(model)) {
+    throw new Error(label + ".model must be a nonempty string");
+  }
+  if (effort !== undefined && (!isNonemptyString(effort) || /\s/.test(effort))) {
+    throw new Error(label + ".effort must be a nonempty string without whitespace");
+  }
+}
+
+function validateProfile(profile, label, requiredFields) {
+  if (!isRecord(profile)) throw new Error(label + " must be an object");
+  for (const field of requiredFields) {
+    if (!isNonemptyString(profile[field])) {
+      throw new Error(label + "." + field + " must be a nonempty string");
+    }
+  }
+  if (!Array.isArray(profile.args) || !profile.args.every(isArgument)) {
+    throw new Error(label + ".args must be an array of strings");
+  }
+  if (profile.env !== undefined && (
+    !isRecord(profile.env) || !Object.entries(profile.env).every(
+      ([name, value]) => name.length > 0 && !/[=\0]/.test(name) && isArgument(value),
+    )
+  )) {
+    throw new Error(label + ".env must be an object of environment names and string values");
+  }
+  validateModelEffort(profile, label);
+}
+
+function validateAgentsConfig(config, source) {
   if (!isNonemptyString(config.workspace)) {
     throw new Error(source + ": workspace must be a nonempty path");
   }
@@ -47,51 +77,67 @@ function validateConfig(config, source) {
 
   for (const [key, agent] of Object.entries(config.agents)) {
     const label = source + ": agents." + key;
-    if (!isRecord(agent)) throw new Error(label + " must be an object");
-    for (const field of ["name", "cmd", "icon"]) {
-      if (!isNonemptyString(agent[field])) {
-        throw new Error(label + "." + field + " must be a nonempty string");
-      }
-    }
-    if (!Array.isArray(agent.args) || !agent.args.every(isArgument)) {
-      throw new Error(label + ".args must be an array of strings");
-    }
+    validateProfile(agent, label, ["name", "cmd", "icon"]);
     if (typeof agent.tint !== "boolean") throw new Error(label + ".tint must be a boolean");
-    if (agent.env !== undefined && (
-      !isRecord(agent.env) || !Object.entries(agent.env).every(
-        ([name, value]) => name.length > 0 && !/[=\0]/.test(name) && isArgument(value),
-      )
-    )) {
-      throw new Error(label + ".env must be an object of environment names and string values");
-    }
   }
-  return config;
 }
 
-export function loadAgentsConfig({
-  repoRoot,
-  homeDir = homedir(),
-  userConfigPath = join(homeDir, ".config", "herdr-lead", "agents.json"),
-}) {
-  const bundledPath = join(repoRoot, "agents.json");
-  const bundled = validateConfig(readJson(bundledPath), bundledPath);
+function validateWorkersConfig(config, source) {
+  if (!isRecord(config.tiers) || Object.keys(config.tiers).length === 0) {
+    throw new Error(source + ": tiers must be a nonempty object");
+  }
+  if (!isNonemptyString(config.defaultTier) || !Object.hasOwn(config.tiers, config.defaultTier)) {
+    throw new Error(source + ": defaultTier must name a configured tier");
+  }
+  if (!WORKER_PLACEMENTS.includes(config.defaultPlacement)) {
+    throw new Error(source + ": defaultPlacement must be pane, tab, or peek");
+  }
+  for (const [key, tier] of Object.entries(config.tiers)) {
+    validateProfile(tier, source + ": tiers." + key, ["cmd", "when"]);
+  }
+}
+
+function loadProfiles(
+  { repoRoot, homeDir = homedir(), userConfigPath },
+  filename, group, validate,
+) {
+  const bundledPath = join(repoRoot, filename);
+  const bundled = readJson(bundledPath);
+  if (!isRecord(bundled)) throw new Error(bundledPath + " must contain a JSON object");
+  validate(bundled, bundledPath);
   if (userConfigPath === null) return bundled;
 
-  const overridePath = expandHome(userConfigPath, homeDir);
+  const overridePath = expandHome(
+    userConfigPath ?? join(homeDir, ".config", "herdr-lead", filename), homeDir,
+  );
   const override = readJson(overridePath, { optional: true });
   if (override === undefined) return bundled;
   if (!isRecord(override)) throw new Error(overridePath + " must contain a JSON object");
-  if (Object.hasOwn(override, "agents") && !isRecord(override.agents)) {
-    throw new Error(overridePath + ": agents must be an object");
+  if (Object.hasOwn(override, group) && !isRecord(override[group])) {
+    throw new Error(overridePath + ": " + group + " must be an object");
   }
 
-  const changes = Object.entries(override.agents ?? {}).map(([key, agent]) => {
-    if (!isRecord(agent)) throw new Error(overridePath + ": agents." + key + " must be an object");
-    const base = Object.hasOwn(bundled.agents, key) ? bundled.agents[key] : undefined;
-    return [key, { ...base, ...agent }];
+  const defaults = bundled[group];
+  const changes = Object.entries(override[group] ?? {}).map(([key, profile]) => {
+    if (!isRecord(profile)) throw new Error(overridePath + ": " + group + "." + key + " must be an object");
+    const base = Object.hasOwn(defaults, key) ? defaults[key] : undefined;
+    const merged = { ...base, ...profile };
+    if (group === "tiers" && merged.args === undefined) merged.args = [];
+    if (profile.model === null) delete merged.model;
+    if (profile.effort === null) delete merged.effort;
+    return [key, merged];
   });
-  const agents = { ...bundled.agents, ...Object.fromEntries(changes) };
-  return validateConfig({ ...bundled, ...override, agents }, overridePath);
+  const config = { ...bundled, ...override, [group]: { ...defaults, ...Object.fromEntries(changes) } };
+  validate(config, overridePath);
+  return config;
+}
+
+export function loadAgentsConfig(options) {
+  return loadProfiles(options, "agents.json", "agents", validateAgentsConfig);
+}
+
+export function loadWorkersConfig(options) {
+  return loadProfiles(options, "workers.json", "tiers", validateWorkersConfig);
 }
 
 export function interpolate(str, vars) {

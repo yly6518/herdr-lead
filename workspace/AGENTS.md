@@ -11,6 +11,8 @@
 ## 派工与验收
 
 - 派工时读取本工作区的 `skills/herdr-orchestrate/SKILL.md`。先用 `hc get "$HC_TERMINAL_ID" --json` 查自己的 Space，再用 `hc ls --json` 发现候选。只向同一 Space、同一目标项目、可用且已确认为 Worker 的终端派工。禁止操作其他 Space 的终端。
+- 依 `workers.json` 主动选档：小修用 `fast`、常规开发用 `default`、复杂排障或设计用 `deep`、只读评审用 `review`。用户指定档位或模型时以其选择为准；写入任务不能交给只读 Worker。
+- 优先复用同 Space、同项目或指定 worktree、档位及实际 CLI/模型/effort 匹配的空闲 Worker；无匹配时用 `herdr-lead spawn --tier <tier> --task "$spec"`。
 - 并行任务逐一列明独占文件、共享接口、验收条件。每个 Worker 仅编辑分配的文件，不派生子 Agent。共享文件只指定一个写入者。
 - 优先用 hc Worker 承担重活，避免调用可能按更高倍率计费的自定义子 Agent。自动启动 Codex Worker 必带 `--no-daemon`；任何自动 Worker 均禁用 `--keep`。
 - 在 Lead 侧展开 `$HC_TERMINAL_ID`，将具体回报地址写进任务。要求 Worker 执行 `hc send <Lead地址> "<摘要>"`；长报告存入唯一的 `/tmp/...` 文件，再回报路径。

@@ -28,7 +28,9 @@ function fixture(t) {
     mkdirSync(dir, { recursive: true });
   }
   for (const dir of ["bin", "src"]) cpSync(join(project, dir), join(repoRoot, dir), { recursive: true });
-  copyFileSync(join(project, "agents.json"), join(repoRoot, "agents.json"));
+  for (const filename of ["agents.json", "workers.json"]) {
+    copyFileSync(join(project, filename), join(repoRoot, filename));
+  }
   const source = join(repoRoot, "bin", "herdr-lead.mjs");
   chmodSync(source, 0o755);
   writeFileSync(join(repoRoot, "workspace", "AGENTS.md"), "Bundled lead rules\n");
@@ -40,6 +42,7 @@ function fixture(t) {
     root, repoRoot, homeDir, binDir, herdrAppHome, pathEnv, source,
     workspace: join(config, "workspace"),
     agents: join(config, "agents.json"),
+    workers: join(config, "workers.json"),
     manifest: join(config, "installed-keys.json"),
     programs: join(herdrAppHome, "programs.json"),
     link: join(binDir, "herdr-lead"),
@@ -86,6 +89,7 @@ test("dry-run plans the exact install actions without touching any files", (t) =
   assert.deepEqual(plan.agents, ["agy"]);
   assert.ok(plan.actions.some(({ action, keys }) => action === "register" && keys[0] === "lead-agy"));
   assert.ok(plan.actions.some(({ action, path }) => action === "link" && path === f.link));
+  assert.ok(plan.actions.some(({ action, path }) => action === "copy" && path === f.workers));
   assert.equal(readFileSync(f.programs, "utf8"), before);
   assert.equal(existsSync(f.binDir), false);
   assert.equal(existsSync(join(f.homeDir, ".config")), false);
@@ -242,4 +246,24 @@ test("malformed Desktop config and unrelated program collisions do not destroy u
   assert.deepEqual(result.agents, []);
   assert.ok(result.actions.some(({ action, key }) => action === "preserve" && key === "lead-agy"));
   assert.deepEqual(readJson(f.programs), collision);
+});
+
+test("install preserves worker overrides until forced and uninstall keeps workers.json", (t) => {
+  const f = fixture(t);
+  f.install({ agentsFilter: ["agy"] });
+  const bundled = readJson(join(f.repoRoot, "workers.json"));
+  assert.deepEqual(readJson(f.workers), bundled);
+
+  const override = { defaultPlacement: "peek", tiers: { deep: { model: null } } };
+  writeJson(f.workers, override);
+  const repeat = f.install({ agentsFilter: ["agy"] });
+  assert.ok(repeat.actions.some(({ action, path }) => action === "preserve" && path === f.workers));
+  assert.deepEqual(readJson(f.workers), override);
+
+  const forced = f.install({ agentsFilter: ["agy"], force: true });
+  assert.ok(forced.actions.some(({ action, path }) => action === "replace" && path === f.workers));
+  assert.deepEqual(readJson(f.workers), bundled);
+  writeJson(f.workers, override);
+  f.uninstall();
+  assert.deepEqual(readJson(f.workers), override);
 });
