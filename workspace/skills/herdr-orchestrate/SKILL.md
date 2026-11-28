@@ -5,17 +5,21 @@ description: Herdr 主理人按任务选档，在当前 Space 内复用或启动
 
 # Herdr Worker 调度
 
+## 沙箱与命令执行规则
+
+- `hc` 和 `herdr-lead` 通常安装于工作区外的 `~/.local/bin`，分别需要访问 `~/.local/state/herdr-core` 和 `~/.config/herdr-lead`。每次工具调用单独执行一条命令，保留可辨认的命令前缀和原始 stderr。不要与 `env`、`ls`、`which` 串联或使用 `2>&1`。
+- 沙箱报 `operation not permitted`、`EPERM` 或 `command not found` / `not found` 时，立即通过宿主批准的非沙箱或提权模式（如 `BypassSandbox`）重试该命令。若无法获准或重试后任一工具仍不可用，立即停止，向用户报告受阻步骤和具体报错。禁止自行代写业务代码。
+- 优先用 `herdr-lead workers` 查档位。默认配置位于 `~/.config/herdr-lead/workers.json`；不要读取 `$HERDR_LEAD_WORKSPACE/workers.json`。
+
 ## 确认目标与终端
 
-在 Lead 的 shell 中查询可用档位、自己的 Space 和当前终端。示例使用 POSIX shell。
+在 Lead 的 shell 中先运行上文的档位查询，再单独查询自己的终端。示例使用 POSIX shell。
 
 ```sh
-herdr-lead workers
 hc get "${HC_TERMINAL_ID:?需要在 Herdr Lead 终端运行}" --json
-hc ls --json
 ```
 
-从 Lead 自己的 JSON 把 `labels["herdr.space"]` 存入 `space_id`，把 `labels["herdr.tab"]` 存入 `tab_id`。初次 `ls` 可能跨 Space 且省略标签。缺少 Space 时先确认归属。
+从 Lead 自己的 JSON 把 `labels["herdr.space"]` 存入 `space_id`，把 `labels["herdr.tab"]` 存入 `tab_id`。另行执行 `hc ls --json` 查看候选；结果可能跨 Space 且省略标签。缺少 Space 时先确认归属。
 
 ## 主动选档与复用
 
@@ -30,7 +34,6 @@ hc ls --json
 
 ```sh
 hc ls --json --label "herdr.space=${space_id:?先确认当前 Space}" --label "herdr.worker_tier=${tier:?先选档}"
-hc get "${worker_id:?填入同 Space 的候选地址}" --json
 ```
 
 只复用同项目或指定 worktree、状态为 `idle` 或 `done` 且归本任务调度的 Worker。核对 `labels["herdr.worker_tier"]`、`herdr.worker_cli`、`herdr.worker_model`、`herdr.worker_effort` 与本次所需值（含单次覆盖），检查运行程序与当前目录。禁止将只读 review Worker 用于写入；跳过标签缺失、已恢复为 shell、正被人工接管或正在等待确认的终端。
@@ -62,7 +65,7 @@ herdr-lead spawn --tier "${tier:?先选档}" --task "$spec"
 
 默认 `--place pane` 沿用 Lead 的 Space 和 Tab，新 Worker 在当前 Tab 拆出可见分屏，正常退出时自动关闭。可选 `--place tab` 在同 Space 新开 Tab，或 `--place peek` 从左侧子 Agent 树点开。启动器清除四个 Lead 变量、标注档位/CLI/模型/effort，并省略 `--keep`。Desktop 接管时可能在 core 内部启用 keep 以便崩溃恢复，后续派工仍须核实 Worker 身份，按上文的 `idle` 或 `done` 规则投递。
 
-**原生 hc 回退。** 仅在启动器不可用时按实际档位展开 CLI 和标签。下例对应随附的 `default`，使用其他档位时须同步参数、标签和沙箱权限，尤其是 `review` 的 `-s read-only`。
+**原生 hc 启动。** 明确选用原生命令时，按实际档位展开 CLI 和标签；遇到上述沙箱错误仍须执行重试和停工规则。下例的 `env -u` 是传给 Worker 的启动参数。下例对应随附的 `default`，使用其他档位时须同步参数、标签和沙箱权限，尤其是 `review` 的 `-s read-only`。
 
 ```sh
 hc run --bg --no-parent --cwd "${HERDR_TARGET_DIR:?缺少业务项目}" \
