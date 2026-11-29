@@ -1,8 +1,0 @@
-{
-  "mcpServers": {
-    "herdr-lead": {
-      "command": "herdr-lead",
-      "args": ["mcp"]
-    }
-  }
-}

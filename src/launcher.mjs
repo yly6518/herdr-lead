@@ -29,6 +29,13 @@ export function isCommandInstalled(cmd, pathEnv) {
   return findExecutable(cmd, pathEnv) !== undefined;
 }
 
+export function resolveHerdrLeadBin({ herdrLeadBin, env = process.env, homeDir = homedir() } = {}) {
+  if (herdrLeadBin) return herdrLeadBin;
+  const path = env.PATH ?? (process.platform === "win32" ? env.Path : undefined);
+  const onPath = path === undefined ? undefined : findExecutable("herdr-lead", path);
+  return onPath ?? findExecutable(join(homeDir, ".local", "bin", "herdr-lead"), "") ?? "herdr-lead";
+}
+
 export function cliName(cmd) {
   return basename(cmd).toLowerCase().replace(/\.exe$/, "");
 }
@@ -102,6 +109,7 @@ export function resolveLaunchSpec({
   extraArgs = [],
   env = process.env,
   homeDir = homedir(),
+  herdrLeadBin,
 }) {
   if (!Object.hasOwn(config.agents, agentKey)) {
     throw new Error("Unknown agent " + JSON.stringify(agentKey) + ". Run herdr-lead list.");
@@ -114,19 +122,33 @@ export function resolveLaunchSpec({
   const configuredArgs = buildModelEffortArgs(agent.cmd, {
     model: agent.model, effort: agent.effort, args: agent.args.map((arg) => interpolate(arg, vars)),
   });
-  const args = [...configuredArgs, ...extraArgs];
-  if (agentKey === "agy" || cliName(agent.cmd) === "agy") assertNoAgyAgentFlag(args);
-
   const agentEnv = Object.fromEntries(
     Object.entries(agent.env ?? {}).map(([key, value]) => [key, interpolate(value, vars)]),
   );
+  const launchEnv = { ...env, ...agentEnv };
+  const cli = cliName(agent.cmd);
+  const mcpPrefix = "mcp_servers.herdr-lead";
+  const mcpArgs = [];
+  if (cli === "codex" && ![...configuredArgs, ...extraArgs].some((arg) => arg.includes(mcpPrefix))) {
+    const mcpConfig = {
+      command: resolveHerdrLeadBin({ herdrLeadBin, env: launchEnv, homeDir }),
+      args: ["mcp"],
+      env_vars: ["HERDR_ROLE", "HC_TERMINAL_ID", "HERDR_TARGET_DIR", "HERDR_LEAD_WORKSPACE", "HERDR_LEAD_AGENT"],
+      tool_timeout_sec: 600,
+    };
+    for (const [key, value] of Object.entries(mcpConfig)) {
+      mcpArgs.push("-c", mcpPrefix + "." + key + "=" + JSON.stringify(value));
+    }
+  }
+  const args = [...configuredArgs, ...mcpArgs, ...extraArgs];
+  if (agentKey === "agy" || cli === "agy") assertNoAgyAgentFlag(args);
+
   return {
     cmd: agent.cmd,
     args,
     cwd: workspace,
     env: {
-      ...env,
-      ...agentEnv,
+      ...launchEnv,
       HERDR_ROLE: "lead",
       HERDR_TARGET_DIR: target,
       HERDR_LEAD_WORKSPACE: workspace,

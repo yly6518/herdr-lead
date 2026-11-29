@@ -54,17 +54,19 @@ hc run --cwd /path/to/project -- herdr-lead agy
 
 ## 接入 Lead 的本地 MCP
 
-`herdr-lead mcp` 使用本地标准输入输出。Lead 工作区随附两种自动加载入口；首次使用时按客户端的工作区信任设置启用。
+默认仅限 Lead 会话。`herdr-lead mcp` 通过本地标准输入输出连接客户端；只有 `HERDR_ROLE=lead` 时才提供编排工具。普通会话或 Worker 即使连接成功，看到的也是空工具列表，直接调用也会被拒绝。`--allow-non-lead` 仅供显式调试。
 
 | Lead CLI | 接入方式 |
 | --- | --- |
-| Antigravity | 自动加载工作区的 `.agents/plugins/herdr-lead/`。其中仅含 `plugin.json` 和 `mcp_config.json`，使用默认 agy 会话，不注册自定义 Agent。 |
+| Antigravity | 安装选中 `agy` 时，`herdr-lead install` 默认将 `herdr-lead` 条目合并到 `~/.gemini/config/mcp_config.json`，保留其他 MCP 服务器。7 个工具均设为 `eager: true`，长等待使用 `timeoutSeconds: 600`。沿用默认 agy 会话，不注册自定义 Agent。 |
 | Claude Code | 自动读取 Lead 工作区根目录的 `.mcp.json`。 |
-| Codex | 在本机注册一次下面的 MCP 服务，再从 Herdr 启动 Lead。 |
+| Codex | `herdr-lead codex` 通过 `-c` 将 MCP 配置传给本次 Lead 会话，透传 Lead 环境变量，并设置 `tool_timeout_sec=600`。无需手动运行 `codex mcp add`，启动器不会写入全局 `~/.codex/config.toml`；Codex Worker 不继承这份会话配置。 |
 
-```sh
-codex mcp add herdr-lead -- herdr-lead mcp
-```
+交互式 Antigravity 在启动时就加载全局 MCP，因此新建和恢复的 Lead 会话在第一轮即可使用编排工具。运行 `herdr-lead uninstall` 会移除安装器添加的全局条目。
+
+若只想在 Lead 工作区启用 MCP，运行 `herdr-lead install --no-agy-global-mcp`，改用该工作区的 `.agents/mcp_config.json`。交互模式下，这种连接通常在发出第一条消息后才就绪。从旧版升级时，`herdr-lead install` 会自动清理内容未改动的旧版插件目录 `.agents/plugins/herdr-lead/`。
+
+**恢复旧会话。** 运行 `herdr-lead agy --target /path/to/project -- --resume <id>`，将 `<id>` 替换为实际会话 ID。默认安装下，第一轮即可调用 `herdr_get_lead_context` 核对目标项目并派工。若安装时选了 `--no-agy-global-mcp`，先用一轮核验工作区和目标目录，确认工具可用后再派工。
 
 七个工具的控制范围限于当前 Space。Lead 用 `herdr_get_lead_context` 核对环境，`herdr_list_workers` 查候选，`herdr_spawn_worker` 新建；用 `herdr_wait_workers` 等事件、`herdr_read_worker` 读回本轮输出、`herdr_send_worker` 交办返修、`herdr_interrupt_worker` 执行中断。默认 pane 保留 parent 并带 `--outlive-parent --no-notify`，同时沿用 Space 和 Tab 标签，Worker 在当前 Tab 拆出可见分屏。
 
@@ -88,7 +90,7 @@ Worker 在终端完成本轮总结即可结束回合。编码总结列改动、�
 | 命令 | 用途 |
 | --- | --- |
 | `herdr-lead list` | 查看配置中的 Agent key。 |
-| `herdr-lead install [--agents a,b] [--all] [--force] [--dry-run]` | 安装工作区、启动入口并注册 Desktop 菜单。用 `--agents agy,codex` 指定子集，或用 `--all` 选择全部配置。加 `--force` 前先预览覆盖范围。 |
+| `herdr-lead install [--agents a,b] [--all] [--no-agy-global-mcp] [--force] [--dry-run]` | 安装工作区、启动入口并注册 Desktop 菜单。用 `--agents agy,codex` 指定子集，或用 `--all` 选择全部配置。加 `--force` 前先预览覆盖范围。 |
 | `herdr-lead <agent-key> [--target <dir>] [--dry-run] [-- <extra-args...>]` | 从当前或指定项目启动 Lead，`--` 后的参数传给该 CLI。 |
 | `herdr-lead workers [--json]` | 查看 Worker 档位与配置；`--json` 供脚本读取。 |
 | `herdr-lead spawn [--tier <tier>] [--model <m>] [--effort <e>] [--place <place>] [--cwd <dir>] [--space <id>] [--tab <id>] [--task <text>] [--dry-run] [-- <extra-args...>]` | 在目标项目启动 Worker。默认档为 `default`，默认位置为 `pane`，另支持 `tab`、`peek`。省略 `--task` 可启动待机 Worker。 |
@@ -97,7 +99,7 @@ Worker 在终端完成本轮总结即可结束回合。编码总结列改动、�
 | `herdr-lead read` | 读取指定 Worker 的终端输出。 |
 | `herdr-lead send` | 由 Lead 向指定 Worker 投递任务或返修要求。 |
 | `herdr-lead interrupt` | 中断指定 Worker 当前执行的任务。 |
-| `herdr-lead mcp` | 启动供 Lead 客户端连接的本地 MCP 服务。 |
+| `herdr-lead mcp [--allow-non-lead]` | 启动供 Lead 客户端连接的本地 MCP 服务。 |
 | `herdr-lead uninstall [--dry-run]` | 预览或执行卸载。 |
 
 ## 定制规则与 Agent
@@ -128,8 +130,8 @@ agy 的部分模型 ID 已包含思考力度后缀，例如这里的 `-xhigh`。
 | --- | --- | --- | --- | --- |
 | `fast` | `write` | codex / `gpt-6.2-sol` | low | 文案、日志、小修、单文件测试 |
 | `default` | `write` | codex / `gpt-6.2-sol` | max | 常规开发、日常迭代、接口联调 |
-| `deep` | `write` | codex / `gpt-6.2-astra` | high | 复杂排障、并发或安全边界、架构实现 |
-| `review` | `review` | codex / `gpt-6.2-astra` | high | 独立只读审查，输出结论与依据 |
+| `deep` | `write` | codex / `gpt-6.2-astra` | high | 复杂修复、并发或安全边界实现、架构改动 |
+| `review` | `review` | codex / `gpt-6.2-astra` | high | 独立审查、跨模块只读调查与根因分析，输出结论与依据 |
 
 Codex 写入角色自动注入 `--no-daemon -s workspace-write -a never`，在工作区沙箱内编辑、运行测试。审查角色注入 `--no-daemon -s read-only -a never`，由沙箱阻止对仓库的写入。两者都关闭运行时提权弹窗，超出沙箱的操作会失败，错误经 Lead 收取。只读审查可用 `git diff --no-ext-diff` 和 `git --no-optional-locks status` 查看差异与未跟踪文件。
 

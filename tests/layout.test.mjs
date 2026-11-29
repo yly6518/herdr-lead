@@ -141,6 +141,7 @@ function fixture(t, overrides = {}) {
   const env = {
     HOME: home, USERPROFILE: home,
     PATH: [tmp, dirname(process.execPath)].join(delimiter),
+    HERDR_ROLE: "lead",
     HC_TERMINAL_ID: "t-lead", HC_LAYOUT_DB: statePath, HC_LAYOUT_TRACE: trace,
   };
 

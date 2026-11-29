@@ -1,0 +1,34 @@
+{
+  "mcpServers": {
+    "herdr-lead": {
+      "command": "herdr-lead",
+      "args": [
+        "mcp"
+      ],
+      "timeoutSeconds": 600,
+      "tools": {
+        "herdr_get_lead_context": {
+          "eager": true
+        },
+        "herdr_list_workers": {
+          "eager": true
+        },
+        "herdr_spawn_worker": {
+          "eager": true
+        },
+        "herdr_wait_workers": {
+          "eager": true
+        },
+        "herdr_read_worker": {
+          "eager": true
+        },
+        "herdr_send_worker": {
+          "eager": true
+        },
+        "herdr_interrupt_worker": {
+          "eager": true
+        }
+      }
+    }
+  }
+}

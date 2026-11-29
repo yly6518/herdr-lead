@@ -134,8 +134,8 @@ switch (command) {
 
   t.after(() => rmSync(root, { recursive: true, force: true }));
 
-  function server(overrides) {
-    const child = spawn(process.execPath, [cli, "mcp"], {
+  function server(overrides, ...args) {
+    const child = spawn(process.execPath, [cli, "mcp", ...args], {
       cwd: root, env: { ...env, ...overrides }, stdio: ["pipe", "pipe", "pipe"],
     });
     const closed = once(child, "close");
@@ -360,4 +360,29 @@ test("CLI wait, read, send and interrupt emit scoped JSON", { timeout: 10_000 },
   const denied = f.command("read", "t-foreign", "--json");
   assert.equal(denied.status, 1);
   assert.match(denied.stderr, /outside the expected Space/);
+});
+
+test("non-Lead MCP sessions handshake but expose no tools and never invoke hc", { timeout: 10_000 }, async (t) => {
+  const f = fixture(t);
+  for (const role of [undefined, "worker"]) {
+    const server = f.server({ HERDR_ROLE: role });
+    const initialized = await server.request("initialize");
+    assert.deepEqual(initialized.result.capabilities, { tools: {} });
+    server.raw('{"jsonrpc":"2.0","method":"notifications/initialized"}\n');
+    assert.deepEqual((await server.request("ping")).result, {});
+    assert.deepEqual((await server.request("tools/list")).result, { tools: [] });
+    assertToolError(await server.call("herdr_get_lead_context"), /HERDR_ROLE=lead.*--allow-non-lead/);
+    assertToolError(await server.call("herdr_spawn_worker", null), /HERDR_ROLE=lead.*--allow-non-lead/);
+  }
+  assert.deepEqual(f.log(), []);
+});
+
+test("--allow-non-lead exposes the seven tools while retaining the Space checks", { timeout: 10_000 }, async (t) => {
+  const f = fixture(t);
+  const server = f.server({ HERDR_ROLE: "worker" }, "--allow-non-lead");
+  const listed = (await server.request("tools/list")).result;
+  assert.deepEqual(listed.tools.map(({ name }) => name), toolNames);
+  assert.equal(value(await server.call("herdr_get_lead_context")).space_id, "sp1");
+  assertToolError(await server.call("herdr_read_worker", { terminal: "t-foreign" }), /outside the expected Space/);
+  assert.ok(f.log().every(([command]) => command === "get"));
 });

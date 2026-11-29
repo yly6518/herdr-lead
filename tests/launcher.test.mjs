@@ -6,9 +6,20 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { expandHome, interpolate, loadAgentsConfig } from "../src/config.mjs";
-import { buildModelEffortArgs, buildWorkerRoleArgs, launchLead, resolveLaunchSpec } from "../src/launcher.mjs";
+import {
+  buildModelEffortArgs, buildWorkerRoleArgs, launchLead, resolveHerdrLeadBin, resolveLaunchSpec,
+} from "../src/launcher.mjs";
 
 const repoRoot = fileURLToPath(new URL("../", import.meta.url));
+
+function codexMcpArgs(leadBin) {
+  return [
+    "-c", "mcp_servers.herdr-lead.command=" + JSON.stringify(leadBin),
+    "-c", 'mcp_servers.herdr-lead.args=["mcp"]',
+    "-c", 'mcp_servers.herdr-lead.env_vars=["HERDR_ROLE","HC_TERMINAL_ID","HERDR_TARGET_DIR","HERDR_LEAD_WORKSPACE","HERDR_LEAD_AGENT"]',
+    "-c", "mcp_servers.herdr-lead.tool_timeout_sec=600",
+  ];
+}
 
 function temporaryHome(t) {
   const root = mkdtempSync(join(realpathSync(tmpdir()), "herdr-lead-launch-"));
@@ -110,7 +121,7 @@ test("builds agent argv and sets Lead environment with literal target and worksp
     HERDR_LEAD_WORKSPACE: workspace,
     HERDR_LEAD_AGENT: "agy",
   });
-  assert.deepEqual(resolveFor("codex").args, ["--no-daemon", "--add-dir", target]);
+  assert.deepEqual(resolveFor("codex").args, ["--no-daemon", "--add-dir", target, ...codexMcpArgs("herdr-lead")]);
   assert.deepEqual(resolveFor("claude").args, ["--add-dir", target]);
   assert.deepEqual(resolveFor("hermes").args, []);
   assert.throws(() => resolveFor("missing"), /Unknown agent/);
@@ -136,7 +147,7 @@ test("launch status includes subprocess exit code, signal, and spawn failure", a
 });
 
 test("CLI dry-run falls back to bundled workspace and hides inherited environment", (t) => {
-  const { fixture, configDir, cwd, run } = cliFixture(t);
+  const { fixture, homeDir, configDir, cwd, run } = cliFixture(t);
   const noWorkspace = run("agy", "--dry-run");
   assert.equal(noWorkspace.status, 1);
   assert.match(noWorkspace.stderr, /Run herdr-lead install/);
@@ -159,7 +170,9 @@ test("CLI dry-run falls back to bundled workspace and hides inherited environmen
   const selected = run("codex", "--target", "nested", "--dry-run");
   assert.equal(selected.status, 0, selected.stderr);
   assert.equal(JSON.parse(selected.stdout).cwd, configured);
-  assert.deepEqual(JSON.parse(selected.stdout).args, ["--no-daemon", "--add-dir", join(cwd, "nested")]);
+  assert.deepEqual(JSON.parse(selected.stdout).args, [
+    "--no-daemon", "--add-dir", join(cwd, "nested"), ...codexMcpArgs(resolveHerdrLeadBin({ homeDir })),
+  ]);
 });
 
 test("CLI invokes a configured agent with Lead cwd and propagates its exit code", (t) => {
@@ -194,12 +207,12 @@ test("model and effort are translated by CLI family and preserve trailing overri
   }));
   const config = loadAgentsConfig({ repoRoot, homeDir });
   const argsFor = (agentKey, extraArgs = []) => resolveLaunchSpec({
-    config, agentKey, homeDir, targetDir: "~/target", extraArgs,
+    config, agentKey, homeDir, targetDir: "~/target", extraArgs, env: {},
   }).args;
   const target = join(homeDir, "target");
   assert.deepEqual(argsFor("codex", ["-m", "one-off"]), [
     "--no-daemon", "-m", "team-model", "-c", 'model_reasoning_effort="max"',
-    "--add-dir", target, "-m", "one-off",
+    "--add-dir", target, ...codexMcpArgs("herdr-lead"), "-m", "one-off",
   ]);
   assert.deepEqual(argsFor("agy"), ["--model", "standard", "--effort", "low", "--add-dir", target]);
   assert.deepEqual(argsFor("claude"), ["--model", "preferred", "--effort", "high", "--add-dir", target]);
@@ -258,4 +271,44 @@ test("Worker role flags are CLI-specific defaults and respect explicit options",
     "--permission-mode=dontAsk",
   ]);
   assert.deepEqual(buildWorkerRoleArgs("opencode", { role: "review", args: ["--native"] }), ["--native"]);
+});
+
+test("herdr-lead binary resolution prefers explicit, PATH, local bin, then the bare command", (t) => {
+  const { homeDir, root } = temporaryHome(t);
+  const pathDir = join(root, "test path");
+  const localDir = join(homeDir, ".local", "bin");
+  const env = { PATH: pathDir };
+  assert.equal(resolveHerdrLeadBin({ env, homeDir }), "herdr-lead");
+  mkdirSync(localDir, { recursive: true });
+  const local = join(localDir, "herdr-lead");
+  writeFileSync(local, "", { mode: 0o755 });
+  assert.equal(resolveHerdrLeadBin({ env, homeDir }), local);
+
+  mkdirSync(pathDir);
+  const onPath = join(pathDir, "herdr-lead");
+  writeFileSync(onPath, "", { mode: 0o755 });
+  assert.equal(resolveHerdrLeadBin({ env, homeDir }), onPath);
+  assert.equal(resolveHerdrLeadBin({ env, homeDir, herdrLeadBin: "/explicit/herdr-lead" }), "/explicit/herdr-lead");
+});
+
+test("Codex Lead injects TOML MCP arguments before extra arguments and respects existing settings", (t) => {
+  const { homeDir } = temporaryHome(t);
+  const config = loadAgentsConfig({ repoRoot, homeDir });
+  const target = join(homeDir, "target");
+  const leadBin = '/path with spaces/"quoted"\\segment/herdr-lead';
+  const base = { config, agentKey: "codex", targetDir: target, homeDir, env: {}, herdrLeadBin: leadBin };
+  assert.deepEqual(resolveLaunchSpec({ ...base, extraArgs: ["resume", "old-id"] }).args, [
+    "--no-daemon", "--add-dir", target, ...codexMcpArgs(leadBin), "resume", "old-id",
+  ]);
+
+  const disabled = ["-c", "mcp_servers.herdr-lead.enabled=false"];
+  assert.deepEqual(resolveLaunchSpec({ ...base, extraArgs: disabled }).args, [
+    "--no-daemon", "--add-dir", target, ...disabled,
+  ]);
+
+  const configured = ["--config", 'mcp_servers.herdr-lead.command="/mine"'];
+  config.agents.codex.args.push(...configured);
+  assert.deepEqual(resolveLaunchSpec({ ...base, extraArgs: ["resume", "old-id"] }).args, [
+    "--no-daemon", "--add-dir", target, ...configured, "resume", "old-id",
+  ]);
 });

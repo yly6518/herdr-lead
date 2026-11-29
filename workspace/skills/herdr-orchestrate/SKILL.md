@@ -8,7 +8,7 @@ description: Herdr 主理人按角色在当前 Space 派工，通过 wait 和 re
 ## 确认环境，选择执行者
 
 1. 调用 `herdr_get_lead_context` 核对 Lead、Space、Tab 和目标项目，再用 `herdr_list_workers` 查候选。按本机档位配置选用 Worker；配置路径为 `~/.config/herdr-lead/workers.json`。
-2. 小修改用 `fast`，常规功能用 `default`，复杂排障或架构实现用 `deep`，三者均为 `role=write`。独立代码或方案审查用 `review`（`role=review`）。遵从用户指定的模型和档位，只读角色不得接写入任务。
+2. 独立代码或方案审查、跨模块只读调查与根因分析优先用 `review`（`role=review`），复杂问题可覆盖模型或 effort。确认需要写入后再按改动选 `fast`（小修）、`default`（常规开发）或 `deep`（复杂修复或架构实现），三者均为 `role=write`。遵从用户指定的模型与档位，只读角色不得接写入任务。
 3. 仅复用同 Space、同项目或指定 worktree、处于 `idle` 或 `done` 且已收齐上轮输出的 Worker。核对角色、档位、CLI、模型和 effort，避开人工接管的终端。复用时由 Lead 调用 `herdr_send_worker`；无匹配者调用 `herdr_spawn_worker`。启动待机 Worker 时省略 `task`。
 4. 任务写明目标、独占文件、接口和验收命令。并行任务各自拥有不同文件。要求 Worker 在自己终端输出改动、测试命令、退出码和未验证项，随后结束回合。执行任务无需调用编排工具。
 

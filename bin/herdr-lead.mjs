@@ -24,8 +24,9 @@ const HELP = "Usage:\n" +
   "  herdr-lead send <terminal> <text> [--require-write] [--lead <id>] [--json]\n" +
   "  herdr-lead interrupt <terminal> [--lead <id>] [--json]\n" +
   "  herdr-lead rebalance [--lead <id>] [--space <id>] [--tab <id>] [--json]\n" +
-  "  herdr-lead mcp\n" +
-  "  herdr-lead install [--agents a,b | --installed-only | --all] [--force] [--dry-run] [--bin-dir <dir>]\n" +
+  "  herdr-lead mcp [--allow-non-lead]\n" +
+  "  herdr-lead install [--agents a,b | --installed-only | --all] [--no-agy-global-mcp]\n" +
+  "                     [--force] [--dry-run] [--bin-dir <dir>]\n" +
   "  herdr-lead uninstall [--dry-run] [--bin-dir <dir>]\n" +
   "  herdr-lead <agent-key> [--target <dir>] [--dry-run] [-- <extra-args...>]\n" +
   "  herdr-lead --help\n\n" +
@@ -77,6 +78,7 @@ function runSetup(command, args) {
   if (command === "install") {
     Object.assign(allowed, {
       "--agents": "value", "--all": "flag", "--installed-only": "flag", "--force": "flag",
+      "--no-agy-global-mcp": "flag",
     });
   }
   const { options } = readOptions(args, allowed);
@@ -101,6 +103,7 @@ function runSetup(command, args) {
     repoRoot,
     agentsFilter,
     installedOnly: !options["--all"],
+    agyGlobalMcp: !options["--no-agy-global-mcp"],
     force: options["--force"],
   }), setup.dryRun);
 }
@@ -301,8 +304,8 @@ async function main([command, ...args]) {
   if (command === "rebalance") return runRebalance(args);
   if (Object.hasOwn(CONTROL_OPTIONS, command)) return runControl(command, args);
   if (command === "mcp") {
-    readOptions(args, {});
-    return runMcpServer({ repoRoot, homeDir });
+    const { options } = readOptions(args, { "--allow-non-lead": "flag" });
+    return runMcpServer({ repoRoot, homeDir, allowNonLead: options["--allow-non-lead"] });
   }
 
   const config = loadAgentsConfig({ repoRoot, homeDir });

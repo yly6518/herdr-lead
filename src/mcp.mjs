@@ -182,9 +182,12 @@ function createTools({ repoRoot, homeDir, env, hcBin }) {
 
 export async function runMcpServer({
   repoRoot, homeDir = homedir(), env = process.env, input = process.stdin, output = process.stdout, hcBin,
+  allowNonLead = false,
 }) {
   const { version } = readJson(join(repoRoot, "package.json"));
-  const callTool = createTools({ repoRoot, homeDir, env, hcBin });
+  const callTool = allowNonLead || env.HERDR_ROLE === "lead"
+    ? createTools({ repoRoot, homeDir, env, hcBin })
+    : undefined;
 
   async function dispatch(line) {
     let request;
@@ -217,9 +220,13 @@ export async function runMcpServer({
         result = {};
         break;
       case "tools/list":
-        result = { tools };
+        result = { tools: callTool ? tools : [] };
         break;
       case "tools/call":
+        if (!callTool) {
+          result = toolResult("Herdr tools require HERDR_ROLE=lead or an explicit --allow-non-lead flag.", true);
+          break;
+        }
         try {
           const args = params?.arguments;
           result = toolResult(await callTool(params?.name, args === undefined ? {} : args));
