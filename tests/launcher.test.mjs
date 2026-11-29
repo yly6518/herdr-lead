@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { expandHome, interpolate, loadAgentsConfig } from "../src/config.mjs";
-import { buildModelEffortArgs, launchLead, resolveLaunchSpec } from "../src/launcher.mjs";
+import { buildModelEffortArgs, buildWorkerRoleArgs, launchLead, resolveLaunchSpec } from "../src/launcher.mjs";
 
 const repoRoot = fileURLToPath(new URL("../", import.meta.url));
 
@@ -235,4 +235,27 @@ test("agent model and effort can inherit or clear and reject malformed overrides
   assert.throws(() => loadAgentsConfig({ repoRoot: root, homeDir }), /agents\.codex\.effort.*without whitespace/);
   writeFileSync(override, JSON.stringify({ agents: { codex: { model: " " } } }));
   assert.throws(() => loadAgentsConfig({ repoRoot: root, homeDir }), /agents\.codex\.model must be a nonempty string/);
+});
+
+test("Worker role flags are CLI-specific defaults and respect explicit options", () => {
+  assert.deepEqual(buildWorkerRoleArgs("/bin/CoDeX.exe", { role: "review" }), ["-s", "read-only", "-a", "never"]);
+  assert.deepEqual(buildWorkerRoleArgs("codex", { role: "write" }), ["-s", "workspace-write", "-a", "never"]);
+  for (const args of [
+    ["-s", "read-only", "-a", "on-request"],
+    ["-sread-only", "-aon-request"],
+    ["--sandbox=read-only", "--ask-for-approval=on-request"],
+    ["--sandbox", "workspace-write", "--approve-for-me"],
+    ["--sandbox=workspace-write", "--dangerously-bypass-approvals-and-sandbox"],
+  ]) {
+    assert.deepEqual(buildWorkerRoleArgs("codex", { role: "write", args }), args);
+  }
+  assert.deepEqual(buildWorkerRoleArgs("agy", { role: "review" }), ["--mode", "plan"]);
+  assert.deepEqual(buildWorkerRoleArgs("agy", { role: "write" }), ["--mode", "accept-edits"]);
+  assert.deepEqual(buildWorkerRoleArgs("agy", { role: "review", args: ["--mode=auto"] }), ["--mode=auto"]);
+  assert.deepEqual(buildWorkerRoleArgs("claude", { role: "review" }), ["--permission-mode", "plan"]);
+  assert.deepEqual(buildWorkerRoleArgs("claude", { role: "write" }), ["--permission-mode", "acceptEdits"]);
+  assert.deepEqual(buildWorkerRoleArgs("claude", { role: "write", args: ["--permission-mode=dontAsk"] }), [
+    "--permission-mode=dontAsk",
+  ]);
+  assert.deepEqual(buildWorkerRoleArgs("opencode", { role: "review", args: ["--native"] }), ["--native"]);
 });

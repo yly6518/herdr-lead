@@ -1,7 +1,33 @@
 import { spawn } from "node:child_process";
+import { accessSync, constants, statSync } from "node:fs";
 import { homedir } from "node:os";
-import { basename, resolve } from "node:path";
+import { basename, delimiter, extname, isAbsolute, join, resolve } from "node:path";
 import { expandHome, interpolate, validateModelEffort } from "./config.mjs";
+
+export function findExecutable(cmd, pathEnv = process.env.PATH ?? "") {
+  if (!cmd) return undefined;
+  const windows = process.platform === "win32";
+  const direct = isAbsolute(cmd) || cmd.includes("/") || (windows && cmd.includes("\\"));
+  const candidates = direct ? [cmd] : pathEnv.split(delimiter).map((dir) => join(dir, cmd));
+  const extensions = windows && !extname(cmd) ? ["", ".exe", ".com"] : [""];
+  for (const candidate of candidates) {
+    for (const extension of extensions) {
+      const file = candidate + extension;
+      try {
+        if (!statSync(file).isFile()) continue;
+        accessSync(file, constants.X_OK);
+        return resolve(file);
+      } catch {
+        // Missing and non-executable candidates both leave PATH search to continue.
+      }
+    }
+  }
+  return undefined;
+}
+
+export function isCommandInstalled(cmd, pathEnv) {
+  return findExecutable(cmd, pathEnv) !== undefined;
+}
 
 export function cliName(cmd) {
   return basename(cmd).toLowerCase().replace(/\.exe$/, "");
@@ -32,6 +58,39 @@ export function buildModelEffortArgs(cmd, { model, effort, args = [] }) {
   }
   if (model != null || effort != null) {
     throw new Error(cmd + " does not support configured model or effort. Put its CLI-specific flags in args.");
+  }
+  return args;
+}
+
+function hasOption(args, ...options) {
+  return args.some((arg) => options.some((option) => (
+    arg === option || arg.startsWith(option + "=") ||
+    (option.length === 2 && arg.startsWith(option))
+  )));
+}
+
+export function buildWorkerRoleArgs(cmd, { role, args = [] }) {
+  const separator = args.indexOf("--");
+  const options = separator === -1 ? args : args.slice(0, separator);
+  const review = role === "review";
+  const cli = cliName(cmd);
+  if (cli === "codex") {
+    const flags = [];
+    if (!hasOption(options, "-s", "--sandbox")) {
+      flags.push("-s", review ? "read-only" : "workspace-write");
+    }
+    if (!hasOption(
+      options, "-a", "--ask-for-approval", "--approve-for-me", "--dangerously-bypass-approvals-and-sandbox",
+    )) {
+      flags.push("-a", "never");
+    }
+    return [...flags, ...args];
+  }
+  if (cli === "agy" && !hasOption(options, "--mode")) {
+    return ["--mode", review ? "plan" : "accept-edits", ...args];
+  }
+  if (cli === "claude" && !hasOption(options, "--permission-mode")) {
+    return ["--permission-mode", review ? "plan" : "acceptEdits", ...args];
   }
   return args;
 }

@@ -1,35 +1,168 @@
-import { spawnSync } from "node:child_process";
+import { execFile, spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { homedir } from "node:os";
-import { basename, resolve } from "node:path";
-import { expandHome, interpolate, isRecord, WORKER_PLACEMENTS } from "./config.mjs";
-import { assertNoAgyAgentFlag, buildModelEffortArgs, cliName, spawnWithSignals } from "./launcher.mjs";
+import { basename, join, resolve } from "node:path";
+import { promisify } from "node:util";
+import { expandHome, interpolate, isRecord, WORKER_PLACEMENTS, WORKER_ROLES } from "./config.mjs";
+import {
+  assertNoAgyAgentFlag, buildModelEffortArgs, buildWorkerRoleArgs, cliName, findExecutable, spawnWithSignals,
+} from "./launcher.mjs";
+
+const exec = promisify(execFile);
+const MAX_BUFFER = 8 * 1024 * 1024;
+const LOOKUP_TIMEOUT = 5_000;
+const pendingSends = new Set();
 
 export const LEAD_ENV_KEYS = Object.freeze([
   "HERDR_ROLE", "HERDR_TARGET_DIR", "HERDR_LEAD_WORKSPACE", "HERDR_LEAD_AGENT",
 ]);
 
-export function readTerminalLabels(terminalId, { hcBin = "hc", env = process.env } = {}) {
-  const result = spawnSync(hcBin, ["get", terminalId, "--json"], {
-    env, encoding: "utf8", timeout: 5_000,
+export function resolveHcBin({ hcBin, env = process.env, homeDir = homedir() } = {}) {
+  if (hcBin) return hcBin;
+  const path = env.PATH ?? (process.platform === "win32" ? env.Path : undefined);
+  const onPath = path === undefined ? undefined : findExecutable("hc", path);
+  return onPath ?? findExecutable(join(homeDir, ".local", "bin", "hc"), "") ?? "hc";
+}
+
+function requireTerminalId(terminalId, localOnly) {
+  if (typeof terminalId !== "string" || !terminalId.trim() ||
+      terminalId.startsWith("-") || /[\0\r\n]/.test(terminalId)) {
+    throw new Error("Expected a Herdr terminal ID or name.");
+  }
+  if (localOnly && terminalId.includes("/")) {
+    throw new Error("Expected a local Herdr terminal. Remote terminals are outside the current Space.");
+  }
+}
+
+function parseObject(stdout, operation) {
+  let data;
+  try {
+    data = JSON.parse(stdout);
+  } catch (error) {
+    throw new Error(operation + ": invalid JSON from hc", { cause: error });
+  }
+  if (!isRecord(data)) throw new Error(operation + ": expected a JSON object from hc");
+  return data;
+}
+
+async function runHcJson(args, options, {
+  timeout = 120_000, operation = "hc " + args[0],
+} = {}) {
+  const { env = process.env } = options;
+  let stdout;
+  try {
+    ({ stdout } = await exec(resolveHcBin(options), args, {
+      env, encoding: "utf8", maxBuffer: MAX_BUFFER, timeout, windowsHide: true,
+    }));
+  } catch (error) {
+    const detail = error.stderr?.trim() || error.message;
+    throw new Error(operation + ": " + detail.slice(0, 2_000), { cause: error });
+  }
+  return parseObject(stdout, operation);
+}
+
+function terminalAddress(terminal, fallback, localOnly) {
+  const address = terminal.address ?? fallback;
+  requireTerminalId(address, localOnly);
+  return address;
+}
+
+function verifyScope(terminal, terminalId, { expectedSpaceId, localOnly }) {
+  if (terminal.labels !== undefined && !isRecord(terminal.labels)) {
+    throw new Error("Expected a labels map for Herdr terminal " + terminalId);
+  }
+  terminalAddress(terminal, terminalId, localOnly);
+  if (expectedSpaceId !== undefined && (
+    typeof expectedSpaceId !== "string" || !expectedSpaceId.trim() ||
+    terminal.labels?.["herdr.space"] !== expectedSpaceId
+  )) {
+    throw new Error("Herdr terminal " + terminalId + " is outside the expected Space " + expectedSpaceId + ".");
+  }
+  return terminal;
+}
+
+export async function getTerminal(terminalId, opts = {}) {
+  requireTerminalId(terminalId, opts.localOnly);
+  const operation = "Cannot read Herdr terminal " + JSON.stringify(terminalId);
+  const terminal = await runHcJson(["get", terminalId, "--json"], opts, {
+    operation, timeout: LOOKUP_TIMEOUT,
   });
-  const context = "Cannot read Herdr terminal " + JSON.stringify(terminalId);
+  return verifyScope(terminal, terminalId, opts);
+}
+
+export async function assertSameSpace(terminalId, expectedSpaceId, opts = {}) {
+  if (typeof expectedSpaceId !== "string" || !expectedSpaceId.trim()) {
+    throw new Error("Expected a nonempty Space ID.");
+  }
+  return getTerminal(terminalId, { ...opts, expectedSpaceId });
+}
+
+export function readTerminalLabels(terminalId, opts = {}) {
+  requireTerminalId(terminalId, opts.localOnly);
+  const { env = process.env } = opts;
+  const result = spawnSync(resolveHcBin(opts), ["get", terminalId, "--json"], {
+    env, encoding: "utf8", timeout: LOOKUP_TIMEOUT, maxBuffer: MAX_BUFFER, windowsHide: true,
+  });
+  const operation = "Cannot read Herdr terminal " + JSON.stringify(terminalId);
   if (result.error || result.status !== 0) {
     const detail = result.error?.message || result.stderr?.trim() || "hc exited with " + (result.signal ?? result.status);
-    throw new Error(context + ": " + detail);
+    throw new Error(operation + ": " + detail);
   }
+  const terminal = verifyScope(parseObject(result.stdout, operation), terminalId, opts);
+  return { spaceId: terminal.labels?.["herdr.space"], tabId: terminal.labels?.["herdr.tab"] };
+}
 
-  let terminal;
-  try {
-    terminal = JSON.parse(result.stdout);
-  } catch (error) {
-    throw new Error(context + ": invalid JSON from hc get", { cause: error });
+export async function getLeadContext(leadTerminalId, opts = {}) {
+  const { env = process.env } = opts;
+  const anchorId = env.HC_TERMINAL_ID || leadTerminalId;
+  if (!anchorId) throw new Error("No Lead terminal. Use --lead (lead_terminal in MCP) or open a Herdr terminal.");
+  const anchor = await getTerminal(anchorId, opts);
+  const spaceId = anchor.labels?.["herdr.space"];
+  if (typeof spaceId !== "string" || !spaceId.trim()) {
+    throw new Error("Lead terminal " + anchorId + " has no herdr.space label.");
   }
-  if (!isRecord(terminal) || (terminal.labels !== undefined && !isRecord(terminal.labels))) {
-    throw new Error(context + ": expected a terminal object with a labels map");
+  const terminal = leadTerminalId && leadTerminalId !== anchorId
+    ? await assertSameSpace(leadTerminalId, spaceId, opts)
+    : anchor;
+  return {
+    terminalId: terminalAddress(terminal, leadTerminalId || anchorId, opts.localOnly),
+    spaceId,
+    tabId: terminal.labels?.["herdr.tab"],
+    targetDir: env.HERDR_TARGET_DIR,
+  };
+}
+
+export async function listSpaceTerminals({ spaceId, tier, role, all = false, ...opts }) {
+  if (typeof spaceId !== "string" || !spaceId.trim()) throw new Error("Expected a nonempty Space ID.");
+  if (opts.expectedSpaceId !== undefined && spaceId !== opts.expectedSpaceId) {
+    throw new Error("Cannot list terminals outside the expected Space " + opts.expectedSpaceId + ".");
   }
-  const labels = terminal.labels ?? {};
-  return { spaceId: labels["herdr.space"], tabId: labels["herdr.tab"] };
+  if (role !== undefined && !WORKER_ROLES.includes(role)) throw new Error("Worker role must be write or review.");
+  const filters = { "herdr.space": spaceId };
+  if (tier !== undefined) filters["herdr.worker_tier"] = tier;
+  if (role !== undefined) filters["herdr.worker_role"] = role;
+  const args = ["ls", "--json"];
+  if (all) args.push("--all");
+  for (const [key, value] of Object.entries(filters)) args.push("--label", key + "=" + value);
+  const value = await runHcJson(args, opts, { timeout: LOOKUP_TIMEOUT });
+  if (!Array.isArray(value.terminals)) throw new Error("Expected a terminals array from hc ls.");
+
+  const terminals = await Promise.all(value.terminals.map(async (row) => {
+    if (!isRecord(row) || typeof row.address !== "string") return undefined;
+    if (opts.localOnly && row.address.includes("/")) return undefined;
+    let labels = row.labels;
+    if (!isRecord(labels)) {
+      try {
+        ({ labels } = await getTerminal(row.address, { ...opts, expectedSpaceId: spaceId }));
+      } catch {
+        // The record may have disappeared or moved between ls and get.
+        return undefined;
+      }
+    }
+    if (!Object.entries(filters).every(([key, value]) => labels?.[key] === value)) return undefined;
+    return { ...row, labels };
+  }));
+  return terminals.filter(Boolean);
 }
 
 function requireLayoutId(value, place, label) {
@@ -52,6 +185,9 @@ export function resolveWorkerSpawnSpec({
   env = process.env,
   homeDir = homedir(),
   newTabId,
+  parentTerminalId,
+  json = false,
+  hcBin,
 }) {
   if (!Object.hasOwn(config.tiers, tier)) {
     throw new Error("Unknown worker tier " + JSON.stringify(tier) + ". Run herdr-lead workers.");
@@ -62,18 +198,21 @@ export function resolveWorkerSpawnSpec({
   requireLayoutId(spaceId, place, "space");
   if (place === "tab") tabId = tabId ?? newTabId ?? ("worker-" + randomUUID().slice(0, 8));
   if (place !== "peek") requireLayoutId(tabId, place, "tab");
+  if (parentTerminalId !== undefined) requireTerminalId(parentTerminalId);
 
   const tierConfig = config.tiers[tier];
   const workerCmd = tierConfig.cmd;
+  const role = tierConfig.role === undefined ? "write" : tierConfig.role;
+  if (!WORKER_ROLES.includes(role)) throw new Error("Worker role must be write or review.");
   model = model === undefined ? tierConfig.model : model;
   effort = effort === undefined ? tierConfig.effort : effort;
-  const workerArgs = [
-    ...buildModelEffortArgs(workerCmd, { model, effort, args: tierConfig.args }), ...extraArgs,
-  ];
+  const args = buildWorkerRoleArgs(workerCmd, { role, args: [...(tierConfig.args ?? []), ...extraArgs] });
+  const workerArgs = [...buildModelEffortArgs(workerCmd, { model, effort, args })];
   const agy = cliName(workerCmd) === "agy";
   if (task !== undefined) {
     if (typeof task !== "string") throw new Error("Worker task must be a string");
     if (agy) workerArgs.push("-i");
+    else if (task.startsWith("-") && !workerArgs.includes("--")) workerArgs.push("--");
     workerArgs.push(task);
   }
   if (agy) assertNoAgyAgentFlag(workerArgs);
@@ -82,12 +221,14 @@ export function resolveWorkerSpawnSpec({
   const labels = { "herdr.space": spaceId };
   if (place !== "peek") labels["herdr.tab"] = tabId;
   labels["herdr.worker_tier"] = tier;
+  labels["herdr.worker_role"] = role;
   labels["herdr.worker_cli"] = basename(workerCmd);
   if (model != null) labels["herdr.worker_model"] = model;
   if (effort != null) labels["herdr.worker_effort"] = effort;
 
-  const hcArgs = ["run", "--bg"];
-  if (place !== "peek") hcArgs.push("--no-parent");
+  const hcArgs = ["run", "--bg", "--outlive-parent", "--no-notify"];
+  if (json) hcArgs.push("--json");
+  if (parentTerminalId !== undefined) hcArgs.push("--parent", parentTerminalId);
   hcArgs.push("--cwd", targetCwd);
   for (const [key, value] of Object.entries(labels)) hcArgs.push("--label", key + "=" + value);
   hcArgs.push("--", workerCmd, ...workerArgs);
@@ -103,11 +244,120 @@ export function resolveWorkerSpawnSpec({
   }
 
   return {
-    tier, place, cwd: targetCwd, labels, hcCmd: "hc", hcArgs, workerCmd, workerArgs,
-    env: spawnEnv, strippedEnv: LEAD_ENV_KEYS,
+    tier, role, place, cwd: targetCwd, labels, hcCmd: resolveHcBin({ hcBin, env, homeDir }),
+    hcArgs, workerCmd, workerArgs, env: spawnEnv, strippedEnv: LEAD_ENV_KEYS,
   };
 }
 
-export function spawnWorker(spec, { hcBin = spec.hcCmd } = {}) {
+export function spawnWorker(spec, { hcBin = spec.hcCmd, capture = false } = {}) {
+  if (capture) return runHcJson(spec.hcArgs, { hcBin, env: spec.env });
   return spawnWithSignals(hcBin, spec.hcArgs, { env: spec.env });
+}
+
+function nonnegativeInteger(value, label) {
+  if (!Number.isSafeInteger(value) || value < 0) throw new Error(label + " must be a nonnegative integer.");
+  return String(value);
+}
+
+async function scopedWaitResult(result, target, opts) {
+  if (opts.expectedSpaceId === undefined) return result;
+  const verified = new Map([[target, Promise.resolve(true)]]);
+  function inSpace(address) {
+    if (typeof address !== "string" || !address) return Promise.resolve(false);
+    if (!verified.has(address)) {
+      verified.set(address, getTerminal(address, opts).then(() => true, () => false));
+    }
+    return verified.get(address);
+  }
+  async function filter(node) {
+    const copy = { ...node };
+    if (Array.isArray(copy.children)) {
+      const children = await Promise.all(copy.children.map(async (child) => (
+        isRecord(child) && await inSpace(child.terminal) ? filter(child) : undefined
+      )));
+      copy.children = children.filter(Boolean);
+    }
+    if (copy.from && !await inSpace(copy.from)) delete copy.from;
+    return copy;
+  }
+  if (result.terminal && !await inSpace(result.terminal)) {
+    throw new Error("hc wait returned a terminal outside the expected Space.");
+  }
+  return filter(result);
+}
+
+export async function waitWorkers({
+  terminalId, children = "any", timeout = 180, leadTerminalId, ...opts
+} = {}) {
+  const seconds = nonnegativeInteger(timeout, "Wait timeout");
+  if (children !== "any" && children !== "all") throw new Error("Wait children must be any or all.");
+  const { env = process.env } = opts;
+  const target = terminalId ?? leadTerminalId ?? env.HC_TERMINAL_ID;
+  let address = target;
+  if (target !== undefined) requireTerminalId(target, opts.localOnly);
+  if (opts.expectedSpaceId !== undefined) {
+    if (!target) throw new Error("A Lead terminal is required to wait within a Space.");
+    const terminal = await getTerminal(target, opts);
+    address = terminalAddress(terminal, target, opts.localOnly);
+  }
+  const flags = ["--json", "--timeout", seconds];
+  const args = terminalId !== undefined
+    ? ["wait", address, ...flags]
+    : ["wait", "--children", children, ...flags, ...(address ? [address] : [])];
+  const result = await runHcJson(args, opts, {
+    timeout: Math.min((timeout + 10) * 1_000, 2_147_483_647),
+  });
+  return scopedWaitResult(result, address, opts);
+}
+
+export async function readWorker(terminalId, { lines = 80, ...opts } = {}) {
+  const count = nonnegativeInteger(lines, "History lines");
+  const terminal = await getTerminal(terminalId, opts);
+  const address = terminalAddress(terminal, terminalId, opts.localOnly);
+  const { text } = await runHcJson(["read", address, "--lines", count, "--json"], opts);
+  if (typeof text !== "string") throw new Error("Expected terminal text from hc read.");
+  return {
+    terminal: address, state: terminal.state, status: terminal.status ?? null,
+    turn: terminal.turn, labels: terminal.labels ?? {}, output: text,
+  };
+}
+
+function terminalIsShell(terminal) {
+  const cmd = terminal.foreground?.argv?.[0] ?? terminal.foreground?.name ?? terminal.argv?.[0];
+  return typeof cmd === "string" &&
+    /^(?:sh|bash|dash|zsh|fish|ksh|csh|tcsh|nu|cmd|powershell|pwsh)$/.test(cliName(cmd).replace(/^-/, ""));
+}
+
+export async function sendToWorker(terminalId, text, { requireWrite = false, ...opts } = {}) {
+  if (typeof text !== "string") throw new Error("Worker task must be a string.");
+  const terminal = await getTerminal(terminalId, opts);
+  const address = terminalAddress(terminal, terminalId, opts.localOnly);
+  if (terminal.state === "finished") throw new Error("Worker " + address + " has finished.");
+  const status = terminal.status?.state;
+  if (!status || terminalIsShell(terminal)) {
+    throw new Error("Terminal " + address + " is a bare shell or has no agent status.");
+  }
+  const labels = terminal.labels ?? {};
+  const review = (labels["herdr.worker_role"] ?? labels["herdr.worker_tier"]) === "review";
+  if (requireWrite && review) throw new Error("Worker " + address + " has the review role and cannot receive a write task.");
+  if (status !== "idle" && status !== "done") {
+    throw new Error("Worker " + address + " is " + status + ". Send requires idle or done.");
+  }
+
+  const args = ["send", "--json"];
+  if (status === "idle") args.push("--if", "idle");
+  args.push("--", address, text);
+  if (pendingSends.has(address)) throw new Error("A send to Worker " + address + " is already pending.");
+  pendingSends.add(address);
+  try {
+    return await runHcJson(args, opts);
+  } finally {
+    pendingSends.delete(address);
+  }
+}
+
+export async function interruptWorker(terminalId, opts = {}) {
+  const terminal = await getTerminal(terminalId, opts);
+  const address = terminalAddress(terminal, terminalId, opts.localOnly);
+  return runHcJson(["interrupt", address, "--json"], opts);
 }

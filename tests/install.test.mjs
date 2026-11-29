@@ -14,6 +14,8 @@ const project = fileURLToPath(new URL("../", import.meta.url));
 const keys = Object.keys(JSON.parse(readFileSync(join(project, "agents.json"), "utf8")).agents);
 const readJson = (path) => JSON.parse(readFileSync(path, "utf8"));
 const writeJson = (path, value) => writeFileSync(path, JSON.stringify(value));
+const pluginDir = join(".agents", "plugins", "herdr-lead");
+const mcpFiles = [".mcp.json", join(pluginDir, "mcp_config.json")];
 
 function fixture(t) {
   const root = mkdtempSync(join(tmpdir(), "herdr-lead-install-"));
@@ -30,6 +32,10 @@ function fixture(t) {
   for (const dir of ["bin", "src"]) cpSync(join(project, dir), join(repoRoot, dir), { recursive: true });
   for (const filename of ["agents.json", "workers.json"]) {
     copyFileSync(join(project, filename), join(repoRoot, filename));
+  }
+  mkdirSync(join(repoRoot, "workspace", pluginDir), { recursive: true });
+  for (const filename of [...mcpFiles, join(pluginDir, "plugin.json")]) {
+    copyFileSync(join(project, "workspace", filename), join(repoRoot, "workspace", filename));
   }
   const source = join(repoRoot, "bin", "herdr-lead.mjs");
   chmodSync(source, 0o755);
@@ -266,4 +272,28 @@ test("install preserves worker overrides until forced and uninstall keeps worker
   writeJson(f.workers, override);
   f.uninstall();
   assert.deepEqual(readJson(f.workers), override);
+});
+
+test("installer renders hidden MCP configs with the executable link and preserves edits until force", (t) => {
+  const f = fixture(t);
+  const plan = f.install({ agentsFilter: ["agy"], dryRun: true });
+  for (const file of mcpFiles) {
+    assert.ok(plan.actions.some(({ action, path }) => action === "copy" && path === join(f.workspace, file)));
+  }
+  assert.deepEqual(f.install({ agentsFilter: ["agy"] }), plan);
+  const plugin = join(f.workspace, pluginDir);
+  assert.deepEqual(readJson(join(plugin, "plugin.json")), { name: "herdr-lead" });
+  assert.equal(existsSync(join(plugin, "agents")), false);
+  const custom = { mcpServers: { "herdr-lead": { command: "/personal/mcp", args: [] } } };
+  for (const file of mcpFiles) {
+    const target = join(f.workspace, file);
+    assert.deepEqual(readJson(target).mcpServers["herdr-lead"], { command: f.link, args: ["mcp"] });
+    writeJson(target, custom);
+  }
+  f.install({ agentsFilter: ["agy"] });
+  for (const file of mcpFiles) assert.deepEqual(readJson(join(f.workspace, file)), custom);
+  f.install({ agentsFilter: ["agy"], force: true });
+  for (const file of mcpFiles) {
+    assert.deepEqual(readJson(join(f.workspace, file)).mcpServers["herdr-lead"], { command: f.link, args: ["mcp"] });
+  }
 });

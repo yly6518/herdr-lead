@@ -8,7 +8,7 @@ import { delimiter, dirname, join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { loadWorkersConfig } from "../src/config.mjs";
-import { LEAD_ENV_KEYS, readTerminalLabels, resolveWorkerSpawnSpec, spawnWorker } from "../src/worker.mjs";
+import { LEAD_ENV_KEYS, readTerminalLabels, resolveHcBin, resolveWorkerSpawnSpec, spawnWorker } from "../src/worker.mjs";
 
 const repoRoot = fileURLToPath(new URL("../", import.meta.url));
 const readJson = (path) => JSON.parse(readFileSync(path, "utf8"));
@@ -54,6 +54,7 @@ function cliFixture(t) {
     '  const lead = Object.keys(process.env).filter(key => /^HERDR_(ROLE|TARGET_DIR|LEAD_WORKSPACE|LEAD_AGENT)$/.test(key));',
     '  fs.writeFileSync(process.env.HC_TRACE, JSON.stringify({ argv, lead, workdir: process.env.WORKDIR }));',
     '  if (process.env.HC_MODE === "signal") process.kill(process.pid, "SIGTERM");',
+    '  if (argv.includes("--json")) { console.log(JSON.stringify({ address: "t-spawned" })); process.exit(0); }',
     '  process.exit(27);',
     '} else process.exit(40);',
     "",
@@ -93,7 +94,8 @@ test("worker config merges partial tiers and supports null-clearing model and ef
   assert.deepEqual(merged.tiers.fast.args, ["--quiet"]);
   assert.equal(merged.tiers.deep.model, undefined);
   assert.equal(merged.tiers.deep.effort, "high");
-  assert.deepEqual(merged.tiers.local, local);
+  assert.deepEqual(merged.tiers.local, { ...local, role: "write" });
+  assert.equal(merged.tiers.review.role, "review");
   assert.deepEqual(merged.tiers.review, original.tiers.review);
 });
 
@@ -102,7 +104,7 @@ test("a new worker tier defaults omitted args to an empty array", (t) => {
   const file = join(configDir, "workers.json");
   const local = { cmd: "codex", when: "Custom tier" };
   writeFileSync(file, JSON.stringify({ tiers: { local } }));
-  assert.deepEqual(loadWorkersConfig({ repoRoot, homeDir }).tiers.local, { ...local, args: [] });
+  assert.deepEqual(loadWorkersConfig({ repoRoot, homeDir }).tiers.local, { ...local, args: [], role: "write" });
 
   writeFileSync(file, JSON.stringify({ tiers: { local: { ...local, args: null } } }));
   assert.throws(() => loadWorkersConfig({ repoRoot, homeDir }), /tiers\.local\.args must be an array/);
@@ -121,6 +123,8 @@ test("worker config rejects invalid defaults and tier fields", (t) => {
     [{ tiers: { deep: { model: "" } } }, /tiers\.deep\.model must be a nonempty string/],
     [{ tiers: { deep: { effort: "very high" } } }, /tiers\.deep\.effort.*without whitespace/],
     [{ tiers: { deep: { args: ["-s", false] } } }, /tiers\.deep\.args must be an array/],
+    [{ tiers: { deep: { role: "admin" } } }, /tiers\.deep\.role must be write or review/],
+    [{ tiers: { deep: { role: null } } }, /tiers\.deep\.role must be write or review/],
     [{ tiers: { deep: { env: { BAD: true } } } }, /tiers\.deep\.env must be an object/],
   ];
   for (const [override, error] of cases) {
@@ -137,18 +141,20 @@ test("worker config rejects invalid defaults and tier fields", (t) => {
 test("four worker tiers translate to Codex flags with optional launch overrides", () => {
   const config = loadWorkersConfig({ repoRoot, userConfigPath: null });
   const expected = {
-    fast: ["gpt-6.2-sol", "low", []],
-    default: ["gpt-6.2-sol", "max", []],
-    deep: ["gpt-6.2-astra", "high", []],
-    review: ["gpt-6.2-astra", "high", ["-s", "read-only"]],
+    fast: ["gpt-6.2-sol", "low", "write"],
+    default: ["gpt-6.2-sol", "max", "write"],
+    deep: ["gpt-6.2-astra", "high", "write"],
+    review: ["gpt-6.2-astra", "high", "review"],
   };
   const base = { config, spaceId: "sp", tabId: "tb", env: {} };
-  for (const [tier, [model, effort, extra]] of Object.entries(expected)) {
+  for (const [tier, [model, effort, role]] of Object.entries(expected)) {
     const spec = resolveWorkerSpawnSpec({ ...base, tier });
     assert.deepEqual(spec.workerArgs, [
-      "--no-daemon", "-m", model, "-c", "model_reasoning_effort=" + JSON.stringify(effort), ...extra,
+      "--no-daemon", "-m", model, "-c", "model_reasoning_effort=" + JSON.stringify(effort),
+      "-s", role === "review" ? "read-only" : "workspace-write", "-a", "never",
     ]);
     assert.equal(spec.labels["herdr.worker_tier"], tier);
+    assert.equal(spec.labels["herdr.worker_role"], role);
     assert.equal(spec.labels["herdr.worker_cli"], "codex");
     assert.equal(spec.labels["herdr.worker_model"], model);
     assert.equal(spec.labels["herdr.worker_effort"], effort);
@@ -158,12 +164,13 @@ test("four worker tiers translate to Codex flags with optional launch overrides"
     ...base, tier: "deep", model: "other", effort: "low", extraArgs: ["-m", "last"], task: "Read this",
   });
   assert.deepEqual(override.workerArgs, [
-    "--no-daemon", "-m", "other", "-c", 'model_reasoning_effort="low"', "-m", "last", "Read this",
+    "--no-daemon", "-m", "other", "-c", 'model_reasoning_effort="low"',
+    "-s", "workspace-write", "-a", "never", "-m", "last", "Read this",
   ]);
   assert.equal(override.labels["herdr.worker_model"], "other");
   assert.equal(override.labels["herdr.worker_effort"], "low");
   const cleared = resolveWorkerSpawnSpec({ ...base, model: null, effort: null });
-  assert.deepEqual(cleared.workerArgs, ["--no-daemon"]);
+  assert.deepEqual(cleared.workerArgs, ["--no-daemon", "-s", "workspace-write", "-a", "never"]);
   assert.equal(Object.hasOwn(cleared.labels, "herdr.worker_model"), false);
   assert.equal(Object.hasOwn(cleared.labels, "herdr.worker_effort"), false);
 });
@@ -173,19 +180,19 @@ test("worker placement sets the layout, parent policy, and target cwd", (t) => {
   const config = loadWorkersConfig({ repoRoot, homeDir });
   const base = { config, spaceId: "sp", env: { HERDR_TARGET_DIR: "~/target" }, homeDir };
   const target = join(homeDir, "target");
-  const pane = resolveWorkerSpawnSpec({ ...base, tabId: "tb" });
+  const pane = resolveWorkerSpawnSpec({ ...base, tabId: "tb", parentTerminalId: "t-lead", json: true });
   assert.deepEqual(pane.hcArgs, [
-    "run", "--bg", "--no-parent", "--cwd", target,
+    "run", "--bg", "--outlive-parent", "--no-notify", "--json", "--parent", "t-lead", "--cwd", target,
     "--label", "herdr.space=sp", "--label", "herdr.tab=tb",
-    "--label", "herdr.worker_tier=default", "--label", "herdr.worker_cli=codex",
+    "--label", "herdr.worker_tier=default", "--label", "herdr.worker_role=write", "--label", "herdr.worker_cli=codex",
     "--label", "herdr.worker_model=gpt-6.2-sol", "--label", "herdr.worker_effort=max",
     "--", "codex", "--no-daemon", "-m", "gpt-6.2-sol", "-c", 'model_reasoning_effort="max"',
+    "-s", "workspace-write", "-a", "never",
   ]);
   assert.equal(pane.cwd, target);
   const tab = resolveWorkerSpawnSpec({ ...base, place: "tab", newTabId: "new", cwd: "~/other" });
   assert.equal(tab.labels["herdr.tab"], "new");
   assert.equal(tab.cwd, join(homeDir, "other"));
-  assert.ok(tab.hcArgs.includes("--no-parent"));
   const chosen = resolveWorkerSpawnSpec({ ...base, place: "tab", newTabId: "new", tabId: "chosen" });
   assert.equal(chosen.labels["herdr.tab"], "chosen");
   const generated = resolveWorkerSpawnSpec({ ...base, place: "tab" });
@@ -193,8 +200,12 @@ test("worker placement sets the layout, parent policy, and target cwd", (t) => {
   const peek = resolveWorkerSpawnSpec({ ...base, place: "peek", tabId: "ignored", env: {} });
   assert.equal(peek.cwd, process.cwd());
   assert.equal(Object.hasOwn(peek.labels, "herdr.tab"), false);
-  assert.equal(peek.hcArgs.includes("--no-parent"), false);
-  for (const spec of [pane, tab, peek]) assert.equal(spec.hcArgs.includes("--keep"), false);
+  for (const spec of [pane, tab, peek]) {
+    assert.ok(spec.hcArgs.includes("--outlive-parent"));
+    assert.ok(spec.hcArgs.includes("--no-notify"));
+    assert.equal(spec.hcArgs.includes("--no-parent"), false);
+    assert.equal(spec.hcArgs.includes("--keep"), false);
+  }
 
   assert.throws(() => resolveWorkerSpawnSpec(base), /pane requires --tab/);
   assert.throws(() => resolveWorkerSpawnSpec({ ...base, spaceId: undefined, place: "peek" }), /peek requires --space/);
@@ -209,7 +220,7 @@ test("Antigravity workers stay idle without a prompt and reject --agent from all
   };
   const base = { config, spaceId: "sp", env: {} };
   const standby = resolveWorkerSpawnSpec(base);
-  const configured = ["--model", "standard", "--effort", "low", "--quiet"];
+  const configured = ["--model", "standard", "--effort", "low", "--mode", "accept-edits", "--quiet"];
   assert.deepEqual(standby.workerArgs, configured);
   assert.equal(standby.labels["herdr.worker_cli"], "AGY.EXE");
   assert.deepEqual(resolveWorkerSpawnSpec({ ...base, task: "--some task" }).workerArgs, [
@@ -242,7 +253,7 @@ test("hc label lookup reads JSON and reports missing executable, invalid output,
     spaceId: "auto-space", tabId: "auto-tab",
   });
   assert.throws(() => readTerminalLabels("t-lead", { hcBin: join(f.root, "missing"), env }), /Cannot read Herdr terminal.*ENOENT/);
-  assert.throws(() => readTerminalLabels("t-lead", { hcBin, env: { ...env, HC_MODE: "invalid" } }), /invalid JSON from hc get/);
+  assert.throws(() => readTerminalLabels("t-lead", { hcBin, env: { ...env, HC_MODE: "invalid" } }), /invalid JSON from hc/);
   assert.throws(() => readTerminalLabels("t-lead", { hcBin, env: { ...env, HC_MODE: "error" } }), /terminal not found/);
 });
 
@@ -255,13 +266,14 @@ test("CLI workers lists config and PATH status without displaying profile env", 
   const table = f.run(["workers"]);
   assert.equal(table.status, 0, table.stderr);
   assert.match(table.stdout, /^Default tier: default\nDefault placement: pane/m);
-  assert.match(table.stdout, /fast\s+codex\s+gpt-6\.2-sol\s+low\s+installed/);
+  assert.match(table.stdout, /fast\s+write\s+codex\s+gpt-6\.2-sol\s+low\s+installed/);
   const result = f.run(["workers", "--json"]);
   assert.equal(result.status, 0, result.stderr);
   assert.doesNotMatch(result.stdout, /canary-private/);
   const config = JSON.parse(result.stdout);
   assert.equal(config.defaultPlacement, "pane");
   assert.equal(config.tiers.review.installed, true);
+  assert.equal(config.tiers.review.role, "review");
   assert.match(config.tiers.review.when, /只读代码审查/);
 });
 
@@ -277,7 +289,7 @@ test("CLI spawn infers only the needed labels and forwards arbitrary task text i
   assert.equal(plan.labels["herdr.space"], "auto-space");
   assert.equal(plan.labels["herdr.tab"], "auto-tab");
   assert.equal(plan.cwd, join(f.homeDir, "project"));
-  assert.deepEqual(plan.workerArgs.slice(-2), ["--extra", "--first line\nsecond -- line"]);
+  assert.deepEqual(plan.workerArgs.slice(-3), ["--extra", "--", "--first line\nsecond -- line"]);
   assert.deepEqual(plan.strippedEnv, LEAD_ENV_KEYS);
   assert.equal(Object.hasOwn(plan, "env"), false);
 
@@ -302,7 +314,7 @@ test("CLI spawn infers only the needed labels and forwards arbitrary task text i
   assert.match(noContext.stderr, /pane requires --space/);
   const noLabels = f.run(["spawn", "--dry-run", "--space", "sp"], { ...infer, HC_MODE: "no-labels" });
   assert.equal(noLabels.status, 1);
-  assert.match(noLabels.stderr, /pane requires --tab/);
+  assert.match(noLabels.stderr, /no herdr\.space label/);
 });
 
 test("worker spawn forwards argv, sanitized env, and hc exit status", async (t) => {
@@ -326,4 +338,29 @@ test("worker spawn forwards argv, sanitized env, and hc exit status", async (t) 
   const result = f.run(["spawn", "--tier", "deep", "--place", "peek", "--space", "sp"], inherited);
   assert.equal(result.status, 27, result.stderr);
   assert.deepEqual(readJson(f.trace), { argv: spec.hcArgs, lead: [], workdir: target });
+});
+
+test("hc discovery falls back to the executable in the user's local bin", (t) => {
+  const f = cliFixture(t);
+  const opts = { homeDir: f.homeDir, env: { PATH: join(f.root, "missing-on-path") } };
+  assert.equal(resolveHcBin(opts), "hc");
+  const dir = join(f.homeDir, ".local", "bin");
+  mkdirSync(dir, { recursive: true });
+  const local = join(dir, "hc");
+  copyFileSync(f.hcBin, local);
+  assert.equal(resolveHcBin(opts), local);
+  assert.equal(resolveHcBin({ ...opts, env: f.env }), f.hcBin);
+  assert.equal(resolveHcBin({ ...opts, env: f.env, hcBin: "override-hc" }), "override-hc");
+});
+
+test("CLI spawn --json binds an explicit parent and returns the new address", (t) => {
+  const f = cliFixture(t);
+  const result = f.run(["spawn", "--tier", "review", "--parent", "t-lead", "--json"]);
+  assert.equal(result.status, 0, result.stderr);
+  assert.deepEqual(JSON.parse(result.stdout), { address: "t-spawned" });
+  const { argv } = readJson(f.trace);
+  assert.equal(argv[argv.indexOf("--parent") + 1], "t-lead");
+  assert.ok(argv.includes("herdr.worker_role=review"));
+  assert.ok(argv.includes("herdr.tab=auto-tab"));
+  assert.ok(argv.includes("--json"));
 });

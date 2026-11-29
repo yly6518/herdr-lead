@@ -3,6 +3,7 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 
 export const WORKER_PLACEMENTS = Object.freeze(["pane", "tab", "peek"]);
+export const WORKER_ROLES = Object.freeze(["write", "review"]);
 
 export function expandHome(path, homeDir = homedir()) {
   if (path === "~") return homeDir;
@@ -93,7 +94,13 @@ function validateWorkersConfig(config, source) {
     throw new Error(source + ": defaultPlacement must be pane, tab, or peek");
   }
   for (const [key, tier] of Object.entries(config.tiers)) {
-    validateProfile(tier, source + ": tiers." + key, ["cmd", "when"]);
+    const label = source + ": tiers." + key;
+    if (isRecord(tier)) {
+      if (tier.args === undefined) tier.args = [];
+      if (tier.role === undefined) tier.role = "write";
+    }
+    validateProfile(tier, label, ["cmd", "when"]);
+    if (!WORKER_ROLES.includes(tier.role)) throw new Error(label + ".role must be write or review");
   }
 }
 
@@ -122,7 +129,6 @@ function loadProfiles(
     if (!isRecord(profile)) throw new Error(overridePath + ": " + group + "." + key + " must be an object");
     const base = Object.hasOwn(defaults, key) ? defaults[key] : undefined;
     const merged = { ...base, ...profile };
-    if (group === "tiers" && merged.args === undefined) merged.args = [];
     if (profile.model === null) delete merged.model;
     if (profile.effort === null) delete merged.effort;
     return [key, merged];

@@ -7,28 +7,32 @@
       "cmd": "codex",
       "model": "gpt-6.2-sol",
       "effort": "low",
-      "args": []
+      "args": [],
+      "role": "write"
     },
     "default": {
       "when": "常规功能开发、日常迭代、接口联调",
       "cmd": "codex",
       "model": "gpt-6.2-sol",
       "effort": "max",
-      "args": []
+      "args": [],
+      "role": "write"
     },
     "deep": {
       "when": "复杂排障、并发/安全边界、架构方案",
       "cmd": "codex",
       "model": "gpt-6.2-astra",
       "effort": "high",
-      "args": []
+      "args": [],
+      "role": "write"
     },
     "review": {
       "when": "只读代码审查、架构评审，不修改仓库",
       "cmd": "codex",
       "model": "gpt-6.2-astra",
       "effort": "high",
-      "args": ["-s", "read-only"]
+      "args": [],
+      "role": "review"
     }
   }
 }

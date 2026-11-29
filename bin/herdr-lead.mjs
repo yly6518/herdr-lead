@@ -6,13 +6,23 @@ import { fileURLToPath } from "node:url";
 import { expandHome, loadAgentsConfig, loadWorkersConfig, WORKER_PLACEMENTS } from "../src/config.mjs";
 import { isCommandInstalled, installLead, uninstallLead } from "../src/install.mjs";
 import { launchLead, resolveLaunchSpec } from "../src/launcher.mjs";
-import { LEAD_ENV_KEYS, readTerminalLabels, resolveWorkerSpawnSpec, spawnWorker } from "../src/worker.mjs";
+import { runMcpServer } from "../src/mcp.mjs";
+import {
+  getLeadContext, interruptWorker, LEAD_ENV_KEYS, readWorker, resolveWorkerSpawnSpec,
+  sendToWorker, spawnWorker, waitWorkers,
+} from "../src/worker.mjs";
 
 const HELP = "Usage:\n" +
   "  herdr-lead list\n" +
   "  herdr-lead workers [--json]\n" +
   "  herdr-lead spawn [--tier <name>] [--model <m>] [--effort <e>] [--place pane|tab|peek]\n" +
-  "                   [--cwd <dir>] [--space <id>] [--tab <id>] [--task <text>] [--dry-run] [-- <extra-args...>]\n" +
+  "                   [--cwd <dir>] [--space <id>] [--tab <id>] [--parent <id>] [--task <text>]\n" +
+  "                   [--json] [--dry-run] [-- <extra-args...>]\n" +
+  "  herdr-lead wait [<terminal>] [--children any|all] [--timeout <sec>] [--lead <id>] [--json]\n" +
+  "  herdr-lead read <terminal> [--lines <n>] [--lead <id>] [--json]\n" +
+  "  herdr-lead send <terminal> <text> [--require-write] [--lead <id>] [--json]\n" +
+  "  herdr-lead interrupt <terminal> [--lead <id>] [--json]\n" +
+  "  herdr-lead mcp\n" +
   "  herdr-lead install [--agents a,b | --installed-only | --all] [--force] [--dry-run] [--bin-dir <dir>]\n" +
   "  herdr-lead uninstall [--dry-run] [--bin-dir <dir>]\n" +
   "  herdr-lead <agent-key> [--target <dir>] [--dry-run] [-- <extra-args...>]\n" +
@@ -104,9 +114,9 @@ function launchWorkspace(config) {
 function listWorkers(args) {
   const { options } = readOptions(args, { "--json": "flag" });
   const { defaultTier, defaultPlacement, tiers } = loadWorkersConfig({ repoRoot, homeDir });
-  const entries = Object.entries(tiers).map(([name, { cmd, model, effort, when }]) => [
+  const entries = Object.entries(tiers).map(([name, { cmd, model, effort, role, when }]) => [
     name,
-    { cmd, model: model ?? null, effort: effort ?? null, installed: isCommandInstalled(cmd), when },
+    { cmd, role, model: model ?? null, effort: effort ?? null, installed: isCommandInstalled(cmd), when },
   ]);
   if (options["--json"]) {
     console.log(JSON.stringify({ defaultTier, defaultPlacement, tiers: Object.fromEntries(entries) }, null, 2));
@@ -116,9 +126,9 @@ function listWorkers(args) {
   console.log("Default tier: " + defaultTier);
   console.log("Default placement: " + defaultPlacement);
   const rows = [
-    ["TIER", "CMD", "MODEL", "EFFORT", "STATUS", "WHEN"],
-    ...entries.map(([name, { cmd, model, effort, installed, when }]) => [
-      name, cmd, model ?? "-", effort ?? "-", installed ? "installed" : "missing", when,
+    ["TIER", "ROLE", "CMD", "MODEL", "EFFORT", "STATUS", "WHEN"],
+    ...entries.map(([name, { cmd, role, model, effort, installed, when }]) => [
+      name, role, cmd, model ?? "-", effort ?? "-", installed ? "installed" : "missing", when,
     ]),
   ];
   const widths = rows[0].slice(0, -1).map((_, column) => Math.max(...rows.map((row) => row[column].length)));
@@ -139,17 +149,24 @@ function exitWithResult({ code, signal }) {
 async function runWorker(args) {
   const { options, extraArgs } = readOptions(args, {
     "--tier": "value", "--model": "value", "--effort": "value", "--place": "value",
-    "--cwd": "value", "--space": "value", "--tab": "value", "--task": "text", "--dry-run": "flag",
+    "--cwd": "value", "--space": "value", "--tab": "value", "--parent": "value",
+    "--task": "text", "--dry-run": "flag", "--json": "flag",
   }, true);
   const config = loadWorkersConfig({ repoRoot, homeDir });
   const place = options["--place"] ?? config.defaultPlacement;
   let spaceId = options["--space"];
   let tabId = options["--tab"];
-  if (WORKER_PLACEMENTS.includes(place) && (!spaceId || (place === "pane" && !tabId))
-      && process.env.HC_TERMINAL_ID) {
-    const parent = readTerminalLabels(process.env.HC_TERMINAL_ID);
+  let parentTerminalId = options["--parent"];
+  const missingLayout = !spaceId || (place === "pane" && !tabId);
+  if (WORKER_PLACEMENTS.includes(place) && (parentTerminalId || process.env.HC_TERMINAL_ID) &&
+      (missingLayout || (parentTerminalId && !options["--dry-run"]))) {
+    const parent = await getLeadContext(parentTerminalId, { homeDir });
+    if (spaceId !== undefined && spaceId !== parent.spaceId) {
+      throw new Error("Parent terminal is outside the requested Space " + spaceId + ".");
+    }
     spaceId ??= parent.spaceId;
     if (place === "pane") tabId ??= parent.tabId;
+    if (parentTerminalId !== undefined) parentTerminalId = parent.terminalId;
   }
 
   const spec = resolveWorkerSpawnSpec({
@@ -162,6 +179,8 @@ async function runWorker(args) {
     spaceId,
     tabId,
     task: options["--task"],
+    parentTerminalId,
+    json: options["--json"],
     extraArgs,
     homeDir,
   });
@@ -171,6 +190,54 @@ async function runWorker(args) {
     return;
   }
   exitWithResult(await spawnWorker(spec));
+}
+
+const CONTROL_OPTIONS = {
+  wait: { "--children": "value", "--timeout": "value" },
+  read: { "--lines": "value" },
+  send: { "--require-write": "flag" },
+  interrupt: {},
+};
+
+async function runControl(command, args) {
+  const rest = [...args];
+  const terminal = rest[0] && !rest[0].startsWith("--") ? rest.shift() : undefined;
+  if (command !== "wait" && !terminal) throw new Error(command + " requires a terminal.");
+  const text = command === "send" ? rest.shift() : undefined;
+  if (command === "send" && text === undefined) throw new Error("send requires task text.");
+  const { options } = readOptions(rest, { ...CONTROL_OPTIONS[command], "--lead": "value", "--json": "flag" });
+  const lead = await getLeadContext(options["--lead"], { homeDir, localOnly: true });
+  const opts = {
+    homeDir, localOnly: true, expectedSpaceId: lead.spaceId,
+    env: { ...process.env, HC_TERMINAL_ID: lead.terminalId },
+  };
+
+  let result;
+  if (command === "wait") {
+    result = await waitWorkers({
+      ...opts, terminalId: terminal, leadTerminalId: lead.terminalId,
+      children: options["--children"],
+      timeout: options["--timeout"] === undefined ? undefined : Number(options["--timeout"]),
+    });
+  } else if (command === "read") {
+    result = await readWorker(terminal, {
+      ...opts, lines: options["--lines"] === undefined ? undefined : Number(options["--lines"]),
+    });
+  } else if (command === "send") {
+    result = await sendToWorker(terminal, text, { ...opts, requireWrite: options["--require-write"] });
+  } else {
+    result = await interruptWorker(terminal, opts);
+  }
+
+  if (options["--json"]) console.log(JSON.stringify(result));
+  else if (command === "read") console.log(result.output);
+  else if (command === "wait") {
+    for (const state of [result, ...(result.children ?? [])]) {
+      console.log([state.terminal, state.reason, state.status].filter(Boolean).join(" "));
+    }
+  } else {
+    console.log(JSON.stringify(result, null, 2));
+  }
 }
 
 async function main([command, ...args]) {
@@ -185,6 +252,11 @@ async function main([command, ...args]) {
 
   if (command === "workers") return listWorkers(args);
   if (command === "spawn") return runWorker(args);
+  if (Object.hasOwn(CONTROL_OPTIONS, command)) return runControl(command, args);
+  if (command === "mcp") {
+    readOptions(args, {});
+    return runMcpServer({ repoRoot, homeDir });
+  }
 
   const config = loadAgentsConfig({ repoRoot, homeDir });
   if (command === "list") {

@@ -1,6 +1,8 @@
 # herdr-lead
 
-从 Herdr Desktop 的项目 Space 启动一位主理人（Lead）。它读项目、澄清需求、派工和验收；Worker 在业务仓库里写代码。切换项目时沿用同一套主理人规则。启动器使用 Node.js，无第三方运行时依赖。
+在 Herdr Desktop 的项目 Space 发出一个本地开发任务，就可以离开终端。v0.2.0-alpha.1 的 Lead 负责派工、等待、收取审查结论，并让原 Worker 修复和复测。目标是在已授权的项目范围内连续完成这些步骤，只在有可验收成果、真实设计分歧或不可恢复的阻塞时通知你。
+
+高影响操作按已有授权处理。未经授权的 push、合入主分支、部署、对外发消息、删除持久数据或向项目外写入任务产物，由 Lead 在执行前一次说明影响并请示。整套编排可在一台电脑上运行，无需内网服务器；启动器使用 Node.js，无第三方运行时依赖。
 
 ## 为什么单独开一个工作区
 
@@ -21,8 +23,8 @@ flowchart LR
         W -->|修改并测试| P
     end
     L -->|读取上下文| P
-    L -->|hc 派工| W
-    W -->|回报给 Lead 终端| L
+    L -->|MCP 派工或返修| W
+    L -->|wait 等状态 · read 取本轮输出| W
 ```
 
 启动器先将调用目录（或 `--target`）保存到 `HERDR_TARGET_DIR`，再切换到 `~/.config/herdr-lead/workspace`，设置 `HERDR_ROLE=lead`、`HERDR_LEAD_WORKSPACE` 和 `HERDR_LEAD_AGENT`。agy、codex、claude 配置通过 `--add-dir` 加入目标目录，Codex 另带 `--no-daemon`。Worker 直接从业务目录启动，通常只加载业务侧项目规则。目录布局解决角色串用；同一系统账号的文件权限、用户级 skills 和 hc 控制权仍然共享，`--add-dir` 本身也不强制只读。
@@ -50,6 +52,24 @@ hc run --cwd /path/to/project -- herdr-lead agy
 
 打开会话后让 Lead 报出角色、当前目录和目标目录。当前目录应是 Lead 工作区，目标目录应是所选业务项目。使用其他 CLI 时，额外确认它能读取工作区规则和目标目录。
 
+## 接入 Lead 的本地 MCP
+
+`herdr-lead mcp` 使用本地标准输入输出。Lead 工作区随附两种自动加载入口；首次使用时按客户端的工作区信任设置启用。
+
+| Lead CLI | 接入方式 |
+| --- | --- |
+| Antigravity | 自动加载工作区的 `.agents/plugins/herdr-lead/`。其中仅含 `plugin.json` 和 `mcp_config.json`，使用默认 agy 会话，不注册自定义 Agent。 |
+| Claude Code | 自动读取 Lead 工作区根目录的 `.mcp.json`。 |
+| Codex | 在本机注册一次下面的 MCP 服务，再从 Herdr 启动 Lead。 |
+
+```sh
+codex mcp add herdr-lead -- herdr-lead mcp
+```
+
+七个工具的控制范围限于当前 Space。Lead 用 `herdr_get_lead_context` 核对环境，`herdr_list_workers` 查候选，`herdr_spawn_worker` 新建；用 `herdr_wait_workers` 等事件、`herdr_read_worker` 读回本轮输出、`herdr_send_worker` 交办返修、`herdr_interrupt_worker` 执行中断。默认 pane 保留 parent 并带 `--outlive-parent --no-notify`，同时沿用 Space 和 Tab 标签，Worker 在当前 Tab 拆出可见分屏。
+
+Worker 在终端完成本轮总结即可结束回合。编码总结列改动、测试命令和退出码；独立审查给出“通过／需返修／需决定”及文件行号。Lead 收到 done 后仍需读取输出、核对实际差异，并在返修后复审新版本。
+
 ## 命令
 
 | 命令 | 用途 |
@@ -59,6 +79,11 @@ hc run --cwd /path/to/project -- herdr-lead agy
 | `herdr-lead <agent-key> [--target <dir>] [--dry-run] [-- <extra-args...>]` | 从当前或指定项目启动 Lead，`--` 后的参数传给该 CLI。 |
 | `herdr-lead workers [--json]` | 查看 Worker 档位与配置；`--json` 供脚本读取。 |
 | `herdr-lead spawn [--tier <tier>] [--model <m>] [--effort <e>] [--place <place>] [--cwd <dir>] [--space <id>] [--tab <id>] [--task <text>] [--dry-run] [-- <extra-args...>]` | 在目标项目启动 Worker。默认档为 `default`，默认位置为 `pane`，另支持 `tab`、`peek`。省略 `--task` 可启动待机 Worker。 |
+| `herdr-lead wait` | 等待 Worker 状态变化或用户新消息；收到事件后读取对应轮次。 |
+| `herdr-lead read` | 读取指定 Worker 的终端输出。 |
+| `herdr-lead send` | 由 Lead 向指定 Worker 投递任务或返修要求。 |
+| `herdr-lead interrupt` | 中断指定 Worker 当前执行的任务。 |
+| `herdr-lead mcp` | 启动供 Lead 客户端连接的本地 MCP 服务。 |
 | `herdr-lead uninstall [--dry-run]` | 预览或执行卸载。 |
 
 ## 定制规则与 Agent
@@ -83,18 +108,20 @@ hc run --cwd /path/to/project -- herdr-lead agy
 
 agy 的部分模型 ID 已包含思考力度后缀，例如这里的 `-xhigh`。对于支持单独设置 `effort` 的 CLI，可按需补充该字段。在 `herdr-lead agy --dry-run` 中核对实际参数。选择模型仍使用默认 agy 会话，无需 `--agent`。
 
-**Worker 档位。** 编辑 `~/.config/herdr-lead/workers.json` 可为不同任务配置 CLI、模型、effort 和附加参数。档位名描述用途，替换模型后仍沿用原来的派工规则。
+**Worker 档位。** 编辑 `~/.config/herdr-lead/workers.json` 可调整档位的 `role`、CLI、模型和 effort。角色决定写入权限，模型与推理力度决定用哪种配置执行任务。
 
-| 档位 | CLI | 模型 | effort | 自动选用场景 |
+| 档位 | role | 默认 CLI / 模型 | effort | 使用场景 |
 | --- | --- | --- | --- | --- |
-| `fast` | codex | `gpt-6.2-sol` | low | 文案、日志、小修、单文件测试 |
-| `default`（默认） | codex | `gpt-6.2-sol` | max | 常规功能、日常迭代、接口联调 |
-| `deep` | codex | `gpt-6.2-astra` | high | 复杂排障、并发或安全边界、架构设计 |
-| `review` | codex | `gpt-6.2-astra` | high | 只读代码或架构评审，附加 `args: ["-s", "read-only"]` |
+| `fast` | `write` | codex / `gpt-6.2-sol` | low | 文案、日志、小修、单文件测试 |
+| `default` | `write` | codex / `gpt-6.2-sol` | max | 常规开发、日常迭代、接口联调 |
+| `deep` | `write` | codex / `gpt-6.2-astra` | high | 复杂排障、并发或安全边界、架构实现 |
+| `review` | `review` | codex / `gpt-6.2-astra` | high | 独立只读审查，输出结论与依据 |
 
-Lead 主动按任务复杂度和读写需求选档，尊重用户指定的档位或模型。先查同 Space、同目标项目或 worktree 的空闲 Worker，核对档位、CLI、模型和 effort（含本次覆盖）。有匹配者才复用，写入任务跳过只读 review Worker；无匹配者再用 `spawn`。每次启动会清除四个 Lead 环境变量，并写入 `herdr.worker_tier`、`herdr.worker_cli`、`herdr.worker_model`、`herdr.worker_effort` 标签。
+Codex 写入角色自动注入 `--no-daemon -s workspace-write -a never`，在工作区沙箱内编辑、运行测试。审查角色注入 `--no-daemon -s read-only -a never`，由沙箱阻止对仓库的写入。两者都关闭运行时提权弹窗，超出沙箱的操作会失败，错误经 Lead 收取。只读审查可用 `git diff --no-ext-diff` 和 `git --no-optional-locks status` 查看差异与未跟踪文件。
 
-要长期调整常规开发的用量，在 `workers.json` 的 `default` 条目把 `model` 改为 `gpt-6.2-astra`、`effort` 改为 `medium`，保留其他字段。要换 CLI，也在相应档位选择 CLI 与它支持的模型，例如 Claude Code 配 `claude-opus-5-5` 或 `claude-sonnet-5-5`，Antigravity 选 `agy`。切换 CLI 时同步调整其专用参数，特别是只读评审所需的权限设置。模型可用性以本机 CLI 和账号为准。
+Lead 优先复用当前 Space、目标项目或 worktree 中角色及配置匹配的空闲 Worker，否则新建。用户可指定模型或档位。启动时清除四个 Lead 专用环境变量，模型覆盖不会把只读角色改成写入角色。
+
+要长期调整常规开发的用量，在 `workers.json` 的 `default` 条目把 `model` 改为 `gpt-6.2-astra`、`effort` 改为 `medium`，保留其他字段。要换 CLI，也在相应档位选择 CLI 与它支持的模型，例如 Claude Code 配 `claude-opus-5-5` 或 `claude-sonnet-5-5`，Antigravity 选 `agy`。角色模式由适配器注入，附加参数应与所选角色一致。模型可用性以本机 CLI 和账号为准。
 
 若只想为一个任务提高推理力度，可在 Lead 终端先预览覆盖后的启动命令。移除 `--dry-run` 即可执行，个人档位配置保持原值。
 
@@ -102,6 +129,22 @@ Lead 主动按任务复杂度和读写需求选档，尊重用户指定的档位
 herdr-lead workers --json
 herdr-lead spawn --tier default --model gpt-6.2-astra --effort medium --task '核对分页接口的返回字段' --dry-run
 ```
+
+## CLI 适配分级
+
+| 级别 | Worker CLI | 适配范围 |
+| --- | --- | --- |
+| Tier 1 · 优先闭环 | Codex | 优先用于无人值守的本地开发和只读审查。写入与审查角色分别使用上表所述沙箱，测试需要的资源仍须落在授权范围内。 |
+| Tier 2 · 有条件适配 | Antigravity、Claude Code | 按 write / review 分别为 agy 注入 `--mode accept-edits` / `--mode plan`，为 claude 注入 `--permission-mode acceptEdits` / `--permission-mode plan`。agy 保持默认 Agent，禁用 `--agent`。编辑和计划模式的实际访问范围、命令审批取决于客户端版本及宿主策略，不能据此承诺全程零弹窗。 |
+| Tier 3 · 手动档 | OpenCode、Cursor、Hermes、Qoder | 可配置启动入口；需自行核对规则加载、写权限、结束状态与输出回收，再决定哪些任务可交给它。 |
+
+## 可选：更强隔离部署
+
+| 级别 | 适用场景与边界 |
+| --- | --- |
+| Level 1 · 本机沙箱（默认） | 本地可信项目可直接使用角色沙箱。并行改动可用独立 worktree；worktree 仍共享 Git 元数据。 |
+| Level 2 · 本机容器或独立 OS 账号 | 需要隔离用户目录、凭据或依赖时，将 Worker 放入 Docker 或专用账号，只授予任务目录和必要测试资源。 |
+| Level 3 · 远程执行 | 通过 `hc machine add` 注册 SSH 可达的执行主机。另行配置远端仓库、Worker CLI 和权限，并核对远端任务归属后使用。 |
 
 ## 卸载
 

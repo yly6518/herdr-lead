@@ -1,30 +1,14 @@
 import { randomUUID } from "node:crypto";
 import {
-  accessSync, constants, copyFileSync, lstatSync, mkdirSync, readdirSync, readlinkSync,
+  constants, copyFileSync, lstatSync, mkdirSync, readdirSync, readlinkSync,
   renameSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync,
 } from "node:fs";
 import { homedir } from "node:os";
-import { basename, delimiter, dirname, extname, isAbsolute, join, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import { expandHome, isRecord, loadAgentsConfig, loadWorkersConfig, readJson } from "./config.mjs";
+import { isCommandInstalled } from "./launcher.mjs";
 
-export function isCommandInstalled(cmd, pathEnv = process.env.PATH ?? "") {
-  if (!cmd) return false;
-  const windows = process.platform === "win32";
-  const direct = isAbsolute(cmd) || cmd.includes("/") || (windows && cmd.includes("\\"));
-  const candidates = direct ? [cmd] : pathEnv.split(delimiter).map((dir) => join(dir, cmd));
-  const extensions = windows && !extname(cmd) ? ["", ".exe", ".com"] : [""];
-
-  return candidates.some((candidate) => extensions.some((extension) => {
-    const file = candidate + extension;
-    try {
-      if (!statSync(file).isFile()) return false;
-      accessSync(file, constants.X_OK);
-      return true;
-    } catch {
-      return false;
-    }
-  }));
-}
+export { isCommandInstalled };
 
 function installPaths({
   homeDir = homedir(),
@@ -60,7 +44,7 @@ function replaceAtomically(path, write) {
   }
 }
 
-function planCopy(plan, source, path, force) {
+function planCopy(plan, source, path, force, render) {
   const existing = lstatSync(path, { throwIfNoEntry: false });
   if (existing && !force) {
     plan.push({ action: "preserve", path, reason: "File already exists" });
@@ -69,19 +53,23 @@ function planCopy(plan, source, path, force) {
   if (existing && !existing.isFile() && !existing.isSymbolicLink()) {
     throw new Error("Cannot replace " + path + " with a file");
   }
+  const contents = render?.(source);
   plan.push({
     action: existing ? "replace" : "copy",
     path,
     source,
     apply: () => {
-      const copy = (destination) => copyFileSync(source, destination, constants.COPYFILE_EXCL);
+      function copy(destination) {
+        if (contents === undefined) copyFileSync(source, destination, constants.COPYFILE_EXCL);
+        else writeFileSync(destination, contents, { flag: "wx", mode: 0o600 });
+      }
       if (existing) replaceAtomically(path, copy);
       else copy(path);
     },
   });
 }
 
-function planWorkspace(plan, source, path, force) {
+function planWorkspace(plan, source, path, force, render) {
   planDirectory(plan, path);
   const info = statSync(source, { throwIfNoEntry: false });
   if (!info) return;
@@ -90,8 +78,8 @@ function planWorkspace(plan, source, path, force) {
   for (const entry of readdirSync(source, { withFileTypes: true })) {
     const from = join(source, entry.name);
     const to = join(path, entry.name);
-    if (entry.isDirectory()) planWorkspace(plan, from, to, force);
-    if (entry.isFile()) planCopy(plan, from, to, force);
+    if (entry.isDirectory()) planWorkspace(plan, from, to, force, render);
+    if (entry.isFile()) planCopy(plan, from, to, force, render);
   }
 }
 
@@ -208,7 +196,19 @@ export function installLead({
   loadWorkersConfig({ repoRoot: root, homeDir, userConfigPath: null });
   const selected = selectedAgents(config.agents, agentsFilter, installedOnly, pathEnv);
   const plan = [];
-  planWorkspace(plan, join(root, "workspace"), paths.workspace, force);
+  const workspaceSource = join(root, "workspace");
+  const mcpTemplates = new Set([
+    join(workspaceSource, ".mcp.json"),
+    join(workspaceSource, ".agents", "plugins", "herdr-lead", "mcp_config.json"),
+  ]);
+  planWorkspace(plan, workspaceSource, paths.workspace, force, (source) => {
+    if (!mcpTemplates.has(source)) return undefined;
+    const document = readJson(source);
+    const server = document?.mcpServers?.["herdr-lead"];
+    if (!isRecord(server)) throw new Error(source + " must declare the herdr-lead MCP server.");
+    server.command = paths.link;
+    return JSON.stringify(document, null, 2) + "\n";
+  });
   planDirectory(plan, join(paths.workspace, "skills", "herdr-orchestrate"));
   planCopy(plan, join(root, "agents.json"), paths.config, force);
   planCopy(plan, join(root, "workers.json"), paths.workers, force);
