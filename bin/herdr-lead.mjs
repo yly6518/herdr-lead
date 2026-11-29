@@ -6,6 +6,7 @@ import { fileURLToPath } from "node:url";
 import { expandHome, loadAgentsConfig, loadWorkersConfig, WORKER_PLACEMENTS } from "../src/config.mjs";
 import { isCommandInstalled, installLead, uninstallLead } from "../src/install.mjs";
 import { launchLead, resolveLaunchSpec } from "../src/launcher.mjs";
+import { rebalanceTabLayout } from "../src/layout.mjs";
 import { runMcpServer } from "../src/mcp.mjs";
 import {
   getLeadContext, interruptWorker, LEAD_ENV_KEYS, readWorker, resolveWorkerSpawnSpec,
@@ -22,6 +23,7 @@ const HELP = "Usage:\n" +
   "  herdr-lead read <terminal> [--lines <n>] [--lead <id>] [--json]\n" +
   "  herdr-lead send <terminal> <text> [--require-write] [--lead <id>] [--json]\n" +
   "  herdr-lead interrupt <terminal> [--lead <id>] [--json]\n" +
+  "  herdr-lead rebalance [--lead <id>] [--space <id>] [--tab <id>] [--json]\n" +
   "  herdr-lead mcp\n" +
   "  herdr-lead install [--agents a,b | --installed-only | --all] [--force] [--dry-run] [--bin-dir <dir>]\n" +
   "  herdr-lead uninstall [--dry-run] [--bin-dir <dir>]\n" +
@@ -169,6 +171,7 @@ async function runWorker(args) {
     if (parentTerminalId !== undefined) parentTerminalId = parent.terminalId;
   }
 
+  const shouldRebalance = place === "pane" && !options["--dry-run"];
   const spec = resolveWorkerSpawnSpec({
     config,
     tier: options["--tier"],
@@ -180,7 +183,7 @@ async function runWorker(args) {
     tabId,
     task: options["--task"],
     parentTerminalId,
-    json: options["--json"],
+    json: options["--json"] || shouldRebalance,
     extraArgs,
     homeDir,
   });
@@ -189,7 +192,50 @@ async function runWorker(args) {
     console.log(JSON.stringify(plan, null, 2));
     return;
   }
-  exitWithResult(await spawnWorker(spec));
+  if (!shouldRebalance) {
+    exitWithResult(await spawnWorker(spec));
+    return;
+  }
+
+  let started;
+  try {
+    started = await spawnWorker(spec, { capture: true });
+  } catch (error) {
+    const cause = error.cause;
+    if (!Number.isInteger(cause?.code) && !cause?.signal) throw error;
+    if (cause.stdout) process.stdout.write(cause.stdout);
+    if (cause.stderr) process.stderr.write(cause.stderr);
+    exitWithResult(cause);
+    return;
+  }
+  if (typeof started.address !== "string" || !started.address) {
+    throw new Error("hc run did not return a terminal address.");
+  }
+  await rebalanceTabLayout({
+    spaceId, tabId, leadTerminalId: parentTerminalId ?? process.env.HC_TERMINAL_ID,
+    addTerminalId: started.address, hcBin: spec.hcCmd, env: spec.env, homeDir,
+  });
+  console.log(options["--json"] ? JSON.stringify(started) : started.address);
+}
+
+async function runRebalance(args) {
+  const { options } = readOptions(args, {
+    "--lead": "value", "--space": "value", "--tab": "value", "--json": "flag",
+  });
+  const lead = await getLeadContext(options["--lead"], { homeDir, localOnly: true });
+  const spaceId = options["--space"] ?? lead.spaceId;
+  if (spaceId !== lead.spaceId) throw new Error("Cannot rebalance outside the Lead's Space " + lead.spaceId + ".");
+  const tabId = options["--tab"] ?? lead.tabId;
+  if (!tabId) throw new Error("Lead terminal has no herdr.tab label. Use --tab <id>.");
+
+  const result = await rebalanceTabLayout({
+    spaceId, tabId, leadTerminalId: lead.terminalId, homeDir, strict: true,
+  });
+  if (options["--json"]) console.log(JSON.stringify(result));
+  else if (!result.applied) console.error("Could not rebalance Tab " + tabId + " (" + result.reason + ").");
+  else if (result.changed) console.log("Balanced " + result.panes + " panes in Tab " + tabId + ".");
+  else console.log("Tab " + tabId + " is already balanced (" + result.panes + " panes).");
+  if (!result.applied) process.exitCode = 1;
 }
 
 const CONTROL_OPTIONS = {
@@ -252,6 +298,7 @@ async function main([command, ...args]) {
 
   if (command === "workers") return listWorkers(args);
   if (command === "spawn") return runWorker(args);
+  if (command === "rebalance") return runRebalance(args);
   if (Object.hasOwn(CONTROL_OPTIONS, command)) return runControl(command, args);
   if (command === "mcp") {
     readOptions(args, {});

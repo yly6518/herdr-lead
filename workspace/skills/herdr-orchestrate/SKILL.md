@@ -14,7 +14,7 @@ description: Herdr 主理人按角色在当前 Space 派工，通过 wait 和 re
 
 ## 等待与收取结果
 
-默认 pane 保留 Lead 为 parent，同时传入 `--outlive-parent --no-notify` 及 `herdr.space`、`herdr.tab` 标签。Worker 在当前 Tab 分屏工作；Lead 重连后先核实终端、任务与轮次，再继续。
+默认 pane 保留 Lead 为 parent，同时传入 `--outlive-parent --no-notify` 及 `herdr.space`、`herdr.tab` 标签。新 Worker 启动后，当前 Tab 的窗格会自动排成平衡网格，键盘焦点保持原位。Lead 重连后先核实终端、任务与轮次，再继续。
 
 通过 `herdr_wait_workers` 等本任务的 Worker。并行时处理先到的事件；只有等待对象确属当前 Lead 的子终端时，才使用按子终端等待。复用其他已核实归属的 Worker 时，按其具体终端等待。
 

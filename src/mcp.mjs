@@ -3,6 +3,7 @@ import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { isRecord, loadWorkersConfig, readJson, WORKER_PLACEMENTS, WORKER_ROLES } from "./config.mjs";
 import { isCommandInstalled } from "./launcher.mjs";
+import { rebalanceTabLayout } from "./layout.mjs";
 import {
   getLeadContext, interruptWorker, listSpaceTerminals, readWorker, resolveHcBin,
   resolveWorkerSpawnSpec, sendToWorker, spawnWorker, waitWorkers,
@@ -148,6 +149,13 @@ function createTools({ repoRoot, homeDir, env, hcBin }) {
         const started = await spawnWorker(spec, { capture: true });
         if (typeof started.address !== "string" || !started.address || started.address.includes("/")) {
           throw new Error("Expected a local terminal address from hc run.");
+        }
+        if (place === "pane") {
+          await rebalanceTabLayout({
+            spaceId: lead.spaceId, tabId: lead.tabId,
+            leadTerminalId: lead.terminalId, addTerminalId: started.address,
+            hcBin: opts.hcBin, env: opts.env, homeDir,
+          });
         }
         return {
           address: started.address, cwd: spec.cwd, tier: spec.tier, role: spec.role,

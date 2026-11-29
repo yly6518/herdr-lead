@@ -70,6 +70,19 @@ codex mcp add herdr-lead -- herdr-lead mcp
 
 Worker 在终端完成本轮总结即可结束回合。编码总结列改动、测试命令和退出码；独立审查给出“通过／需返修／需决定”及文件行号。Lead 收到 done 后仍需读取输出、核对实际差异，并在返修后复审新版本。
 
+## 同 Tab 分屏
+
+默认 `pane` 模式下，`herdr-lead spawn` 和 `herdr_spawn_worker` 启动 Worker 后，会通过 herdr-core 的 herdr-app 布局文档重排当前 Tab，保留键盘焦点。下表的窗格数包含 Lead。
+
+| 窗格数 | 布局 |
+| --- | --- |
+| 2 | Lead 在左，Worker 在右，各占一半。 |
+| 3 | Lead 占左半屏，两个 Worker 在右半屏上下均分。 |
+| 4 | 2×2 均分，Lead 在左上，占四分之一。 |
+| 5 个及以上 | Lead 始终在左上，其余窗格分行排布。5 格上 2 下 3，6 格为 2 行 3 列，9 格为 3 行 3 列。 |
+
+需要手动整理时运行 `herdr-lead rebalance`。若桌面布局文档不可用或自动重排出错，会静默沿用 Herdr 默认布局。
+
 ## 命令
 
 | 命令 | 用途 |
@@ -79,6 +92,7 @@ Worker 在终端完成本轮总结即可结束回合。编码总结列改动、�
 | `herdr-lead <agent-key> [--target <dir>] [--dry-run] [-- <extra-args...>]` | 从当前或指定项目启动 Lead，`--` 后的参数传给该 CLI。 |
 | `herdr-lead workers [--json]` | 查看 Worker 档位与配置；`--json` 供脚本读取。 |
 | `herdr-lead spawn [--tier <tier>] [--model <m>] [--effort <e>] [--place <place>] [--cwd <dir>] [--space <id>] [--tab <id>] [--task <text>] [--dry-run] [-- <extra-args...>]` | 在目标项目启动 Worker。默认档为 `default`，默认位置为 `pane`，另支持 `tab`、`peek`。省略 `--task` 可启动待机 Worker。 |
+| `herdr-lead rebalance [--lead <id>] [--space <id>] [--tab <id>] [--json]` | 手动将当前 Tab 的窗格重排为平衡网格。 |
 | `herdr-lead wait` | 等待 Worker 状态变化或用户新消息；收到事件后读取对应轮次。 |
 | `herdr-lead read` | 读取指定 Worker 的终端输出。 |
 | `herdr-lead send` | 由 Lead 向指定 Worker 投递任务或返修要求。 |
