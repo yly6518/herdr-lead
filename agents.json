@@ -11,7 +11,7 @@
     "codex": {
       "name": "Lead · Codex",
       "cmd": "codex",
-      "args": ["--no-daemon", "--add-dir", "{target_dir}"],
+      "args": ["--no-daemon"],
       "icon": "icons/shell.svg",
       "tint": true
     },

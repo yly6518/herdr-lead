@@ -213,7 +213,7 @@ test("worker placement sets the layout, parent policy, and target cwd", (t) => {
   assert.throws(() => resolveWorkerSpawnSpec({ ...base, tier: "missing" }), /Unknown worker tier/);
 });
 
-test("Antigravity workers stay idle without a prompt and reject --agent from all argv sources", () => {
+test("Antigravity workers stay idle without a task, preserve prompts, and reject agent options", () => {
   const config = {
     defaultTier: "fast", defaultPlacement: "peek",
     tiers: { fast: { cmd: "/bin/AGY.EXE", model: "standard", effort: "low", args: ["--quiet"] } },
@@ -223,11 +223,12 @@ test("Antigravity workers stay idle without a prompt and reject --agent from all
   const configured = ["--model", "standard", "--effort", "low", "--mode", "accept-edits", "--quiet"];
   assert.deepEqual(standby.workerArgs, configured);
   assert.equal(standby.labels["herdr.worker_cli"], "AGY.EXE");
-  assert.deepEqual(resolveWorkerSpawnSpec({ ...base, task: "--some task" }).workerArgs, [
-    ...configured, "-i", "--some task",
-  ]);
-  assert.throws(() => resolveWorkerSpawnSpec({ ...base, extraArgs: ["--agent", "other"] }), /does not accept --agent/);
-  assert.throws(() => resolveWorkerSpawnSpec({ ...base, task: "--agent=other" }), /does not accept --agent/);
+  for (const task of ["--some task", "--agent=other"]) {
+    assert.deepEqual(resolveWorkerSpawnSpec({ ...base, task }).workerArgs, [...configured, "-i", task]);
+  }
+  for (const extraArgs of [["--agent", "other"], ["-agent=other"]]) {
+    assert.throws(() => resolveWorkerSpawnSpec({ ...base, extraArgs }), /does not accept --agent/);
+  }
   config.tiers.fast.args = ["--agent=other"];
   assert.throws(() => resolveWorkerSpawnSpec(base), /does not accept --agent/);
 });

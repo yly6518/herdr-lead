@@ -41,9 +41,43 @@ export function cliName(cmd) {
 }
 
 export function assertNoAgyAgentFlag(args) {
-  if (args.some((arg) => arg === "--agent" || arg.startsWith("--agent="))) {
+  if (hasOption(findAgyOptions(args), "--agent")) {
     throw new Error("Antigravity uses the standard quota and does not accept --agent.");
   }
+}
+
+function isOption(arg) {
+  return arg !== "-" && arg.startsWith("-");
+}
+
+function normalizeAgyOption(arg) {
+  // Go accepts either dash prefix for the same flag name.
+  return isOption(arg) && !arg.startsWith("--") ? "-" + arg : arg;
+}
+
+function findOptionIndices(args, optionsWithValue) {
+  const indices = [];
+  for (let index = 0; index < args.length; index += 1) {
+    const arg = args[index];
+    if (arg === "--") break;
+    if (!isOption(arg)) continue;
+    indices.push(index);
+    // A required value can start with a dash. Attached values are part of the option token.
+    if (optionsWithValue.has(arg)) index += 1;
+  }
+  return indices;
+}
+
+function findAgyOptions(args) {
+  const matchingArgs = args.map(normalizeAgyOption);
+  return findOptionIndices(matchingArgs, AGY_OPTIONS_WITH_VALUE).map((index) => matchingArgs[index]);
+}
+
+function agySkipsPermissions(options) {
+  const prefix = SKIP_PERMISSIONS_OPTION + "=";
+  // Go's flag parser uses the last supplied value.
+  const option = options.findLast((arg) => arg === SKIP_PERMISSIONS_OPTION || arg.startsWith(prefix));
+  return option === SKIP_PERMISSIONS_OPTION || AGY_TRUE_VALUES.has(option?.slice(prefix.length));
 }
 
 export function buildModelEffortArgs(cmd, { model, effort, args = [] }) {
@@ -53,7 +87,8 @@ export function buildModelEffortArgs(cmd, { model, effort, args = [] }) {
     const flags = ["--no-daemon"];
     if (model != null) flags.push("-m", model);
     if (effort != null) flags.push("-c", "model_reasoning_effort=" + JSON.stringify(effort));
-    return [...flags, ...args.filter((arg) => arg !== "--no-daemon")];
+    const optionIndices = new Set(findOptionIndices(args, CODEX_OPTIONS_WITH_VALUE));
+    return [...flags, ...args.filter((arg, index) => arg !== "--no-daemon" || !optionIndices.has(index))];
   }
   if (cli === "agy" || cli === "claude") {
     const flags = [];
@@ -77,27 +112,210 @@ function hasOption(args, ...options) {
 }
 
 export function buildWorkerRoleArgs(cmd, { role, args = [] }) {
-  const separator = args.indexOf("--");
-  const options = separator === -1 ? args : args.slice(0, separator);
   const review = role === "review";
   const cli = cliName(cmd);
   if (cli === "codex") {
+    const options = findOptionIndices(args, CODEX_OPTIONS_WITH_VALUE).map((index) => args[index]);
+    if (CODEX_SANDBOX_AND_APPROVAL_OPTIONS.some((option) => options.includes(option))) return args;
+
     const flags = [];
     if (!hasOption(options, "-s", "--sandbox")) {
       flags.push("-s", review ? "read-only" : "workspace-write");
     }
-    if (!hasOption(
-      options, "-a", "--ask-for-approval", "--approve-for-me", "--dangerously-bypass-approvals-and-sandbox",
-    )) {
+    if (!hasOption(options, "-a", "--ask-for-approval")) {
       flags.push("-a", "never");
     }
     return [...flags, ...args];
   }
-  if (cli === "agy" && !hasOption(options, "--mode")) {
-    return ["--mode", review ? "plan" : "accept-edits", ...args];
+  const mode = WORKER_MODE_DEFAULTS.get(cli);
+  if (!mode) return args;
+  const agy = cli === "agy";
+  const options = agy
+    ? findAgyOptions(args)
+    : findOptionIndices(args, mode.optionsWithValue).map((index) => args[index]);
+  const skipPermissions = agy ? agySkipsPermissions(options) : options.includes(SKIP_PERMISSIONS_OPTION);
+  if (skipPermissions || hasOption(options, mode.option)) return args;
+  return [mode.option, review ? "plan" : mode.write, ...args];
+}
+
+const SKIP_PERMISSIONS_OPTION = "--dangerously-skip-permissions";
+const AGY_TRUE_VALUES = new Set(["1", "t", "T", "TRUE", "true", "True"]);
+const AGY_OPTIONS_WITH_VALUE = new Set([
+  "--i", "--p", "--r", "--add-dir", "--agent", "--conversation", "--effort", "--input-format", "--json-schema",
+  "--log-file", "--mode", "--model", "--output-format", "--print", "--print-timeout", "--project",
+  "--prompt", "--prompt-interactive", "--resume", "--settings",
+]);
+
+const WORKER_MODE_DEFAULTS = new Map([
+  ["agy", {
+    option: "--mode",
+    write: "accept-edits",
+  }],
+  ["claude", {
+    option: "--permission-mode",
+    write: "acceptEdits",
+    optionsWithValue: new Set([
+      "-n", "--add-dir", "--agent", "--agents", "--allowedTools", "--allowed-tools", "--append-system-prompt",
+      "--append-system-prompt-file", "--autocompact", "--betas", "--debug-file", "--disallowedTools",
+      "--disallowed-tools", "--effort", "--environment", "--fallback-model", "--file", "--input-format",
+      "--json-schema", "--max-budget-usd", "--mcp-config", "--model", "--name", "--output-format",
+      "--permission-mode", "--permission-prompts", "--plugin-dir", "--plugin-url",
+      "--remote-control-session-name-prefix", "--session-id", "--setting-sources", "--settings", "--system-prompt",
+      "--system-prompt-file", "--system-prompt-snapshot", "--tools",
+    ]),
+  }],
+]);
+
+const LEGACY_CODEX_LEAD_ARGS = ["--no-daemon", "--add-dir", "{target_dir}"];
+const CODEX_SANDBOX_AND_APPROVAL_OPTIONS = [
+  "--approve-for-me", "--dangerously-bypass-approvals-and-sandbox", "--yolo",
+];
+const CODEX_PERMISSION_OPTIONS = new Set([
+  "-s", "--sandbox", ...CODEX_SANDBOX_AND_APPROVAL_OPTIONS, "-p", "--profile",
+]);
+const CODEX_PERMISSION_CONFIG = /^(?:sandbox_mode|default_permissions|permissions)(?:\..+)?$/;
+const CODEX_INFORMATION_OPTIONS = new Set(["-h", "--help", "-V", "--version"]);
+const CODEX_OPTIONS_WITH_VALUE = new Set([
+  "-c", "--config", "-m", "--model", "-i", "--image", "-C", "--cd", "-a", "--ask-for-approval",
+  "--add-dir", "--enable", "--disable", "--remote", "--remote-auth-token-env", "--local-provider",
+  "-p", "--profile", "-s", "--sandbox",
+  "-o", "--output-last-message", "--output-schema", "--color", "--thread-source", "--cyber-access-program",
+]);
+const CODEX_NON_EXEC_COMMANDS = new Set([
+  "agents", "app", "app-server", "apply", "a", "archive", "cloud", "completion", "debug", "delete",
+  "doctor", "exec-server", "features", "fork", "help", "login", "logout", "mcp", "migrate-nfs-db",
+  "migrate-rollouts", "plugin", "queue", "remote-control", "resume", "review", "sandbox", "unarchive", "update",
+]);
+const CODEX_EXEC_SUBCOMMANDS = new Set(["resume", "fork", "review", "help"]);
+const CODEX_LEAD_MCP_PREFIX = "mcp_servers.herdr-lead";
+
+function definesLeadMcpServer(value) {
+  if (!value.trimStart().startsWith("{")) return false;
+  const field = /^(?:\s|#[^\r\n]*\r?\n)*(?:herdr-lead|"herdr-lead"|'herdr-lead')\s*[.=]/;
+  // Skip TOML strings and comments when counting inline-table delimiters.
+  const tokens = value.matchAll(/"""(?:\\.|"(?!"")|[^"\\])*"{3,5}|'''.*?'{3,5}|"(?:\\.|[^"\\])*"|'[^']*'|#[^\r\n]*|[{}[\],]/gs);
+  let depth = 0;
+  for (const { 0: token, index } of tokens) {
+    if (token === "{" || token === "[") depth += 1;
+    else if (token === "}" || token === "]") depth -= 1;
+    if (depth === 0) break;
+    if (depth === 1 && (token === "{" || token === ",") && field.test(value.slice(index + 1))) return true;
   }
-  if (cli === "claude" && !hasOption(options, "--permission-mode")) {
-    return ["--permission-mode", review ? "plan" : "acceptEdits", ...args];
+  return false;
+}
+
+function normalizeCodexLeadMcpKey(key) {
+  const path = key.split(".").map((segment) => segment.trim().replace(/^(["'])(.*)\1$/, "$2"));
+  if (path[0] !== "mcp_servers") return undefined;
+  if (path.length === 1 || path[1] === "herdr-lead") return path.join(".");
+}
+
+function parseCodexLeadArgs(configuredArgs, extraArgs) {
+  const args = [...configuredArgs, ...extraArgs];
+  let useDefaultSandbox = true;
+  let subcommands = CODEX_NON_EXEC_COMMANDS;
+  let trailingImageScope;
+  const configOptions = [];
+  for (let index = 0; index < args.length; index += 1) {
+    const arg = args[index];
+    if (arg === "--") break;
+    if (!isOption(arg)) {
+      if (subcommands.has(arg)) useDefaultSandbox = false;
+      if (arg === "exec" || arg === "e") subcommands = CODEX_EXEC_SUBCOMMANDS;
+      continue;
+    }
+
+    const option = arg.startsWith("--") ? arg.split("=", 1)[0] : arg.slice(0, 2);
+    if (CODEX_PERMISSION_OPTIONS.has(option) || CODEX_INFORMATION_OPTIONS.has(option)) useDefaultSandbox = false;
+    if (!CODEX_OPTIONS_WITH_VALUE.has(option)) continue;
+
+    const start = index;
+    const attachedValue = arg.slice(option.length);
+    const image = option === "-i" || option === "--image";
+    // Injected options terminate a configured image list before the forwarded arguments.
+    const valuesEnd = image && index < configuredArgs.length ? configuredArgs.length : args.length;
+    const separateValue = attachedValue === "" && index + 1 < valuesEnd && !isOption(args[index + 1]);
+    const value = separateValue ? args[++index] : attachedValue.replace(/^=/, "");
+    if (image && separateValue) {
+      while (index + 1 < valuesEnd && !isOption(args[index + 1])) index += 1;
+      if (index + 1 === configuredArgs.length) {
+        trailingImageScope = subcommands === CODEX_EXEC_SUBCOMMANDS ? "exec" : "root";
+      }
+    }
+    if (option !== "-c" && option !== "--config") continue;
+    const equals = value.indexOf("=");
+    if (equals === -1) continue;
+    const key = value.slice(0, equals).trim();
+    if (CODEX_PERMISSION_CONFIG.test(key)) useDefaultSandbox = false;
+
+    const valuePrefix = separateValue ? "" : arg.slice(0, arg.length - value.length);
+    configOptions.push({ start, end: index + 1, key, assignment: value.slice(equals), valuePrefix });
+  }
+  return { args, useDefaultSandbox, configOptions, trailingImageScope };
+}
+
+function applyCodexMcpOverrides(args, configOptions) {
+  const mcpOverrides = new Set();
+  let mcpParentOverrideEnd = 0;
+  for (const { end, key, assignment, valuePrefix } of configOptions) {
+    const mcpKey = normalizeCodexLeadMcpKey(key);
+    if (mcpKey === undefined) continue;
+    if (mcpKey === "mcp_servers") {
+      // A parent assignment replaces all earlier server settings.
+      mcpOverrides.clear();
+      mcpParentOverrideEnd = end;
+      if (definesLeadMcpServer(assignment.slice(1))) mcpOverrides.add(CODEX_LEAD_MCP_PREFIX);
+    } else {
+      mcpOverrides.add(mcpKey);
+    }
+    if (mcpKey !== key) {
+      // Codex treats quotes in CLI override paths as part of the key name.
+      args[end - 1] = valuePrefix + mcpKey + assignment;
+    }
+  }
+  return { mcpOverrides, mcpParentOverrideEnd };
+}
+
+function terminateConfiguredImageList({ args, configOptions, trailingImageScope }, insertionIndex) {
+  let start = args.indexOf("--no-daemon");
+  if (start < 0 || start >= insertionIndex) return;
+  let end = start + 1;
+  if (trailingImageScope === "exec") {
+    // --no-daemon belongs to the root command. Move the closest config option while preserving config order.
+    const option = configOptions.findLast(({ end }) => end <= insertionIndex) ??
+      configOptions.find(({ start }) => start >= insertionIndex);
+    if (!option) return;
+    ({ start, end } = option);
+  }
+  const existing = args.splice(start, end - start);
+  const destination = start < insertionIndex ? insertionIndex - existing.length : insertionIndex;
+  args.splice(destination, 0, ...existing);
+}
+
+function buildCodexLeadArgs(configuredArgs, extraArgs, binOptions) {
+  const parsed = parseCodexLeadArgs(configuredArgs, extraArgs);
+  const { args, useDefaultSandbox, configOptions, trailingImageScope } = parsed;
+  const { mcpOverrides, mcpParentOverrideEnd } = applyCodexMcpOverrides(args, configOptions);
+  const mcpArgs = [];
+  if (!mcpOverrides.has(CODEX_LEAD_MCP_PREFIX)) {
+    const stdioDefaults = mcpOverrides.has(CODEX_LEAD_MCP_PREFIX + ".url") ? {} : {
+      command: resolveHerdrLeadBin(binOptions),
+      args: ["mcp"],
+      env_vars: ["HERDR_ROLE", "HC_TERMINAL_ID", "HERDR_TARGET_DIR", "HERDR_LEAD_WORKSPACE", "HERDR_LEAD_AGENT"],
+    };
+    for (const [field, value] of Object.entries({ ...stdioDefaults, tool_timeout_sec: 600 })) {
+      const key = CODEX_LEAD_MCP_PREFIX + "." + field;
+      if (!mcpOverrides.has(key)) mcpArgs.push("-c", key + "=" + JSON.stringify(value));
+    }
+  }
+  const separator = configuredArgs.indexOf("--");
+  const insertionIndex = separator === -1 ? configuredArgs.length : separator;
+  const defaults = useDefaultSandbox ? ["-s", "workspace-write"] : [];
+  if (mcpParentOverrideEnd > insertionIndex) args.splice(mcpParentOverrideEnd, 0, ...mcpArgs);
+  else defaults.push(...mcpArgs);
+  if (defaults.length > 0) args.splice(insertionIndex, 0, ...defaults);
+  else if (trailingImageScope && extraArgs.length > 0 && !isOption(extraArgs[0])) {
+    terminateConfiguredImageList(parsed, insertionIndex);
   }
   return args;
 }
@@ -116,31 +334,24 @@ export function resolveLaunchSpec({
   }
 
   const agent = config.agents[agentKey];
+  const cli = cliName(agent.cmd);
   const workspace = resolve(expandHome(config.workspace, homeDir));
   const target = resolve(expandHome(targetDir, homeDir));
   const vars = { target_dir: target, workspace };
+  const isLegacyCodexArgs = agentKey === "codex" && cli === "codex" &&
+    agent.args.length === LEGACY_CODEX_LEAD_ARGS.length &&
+    LEGACY_CODEX_LEAD_ARGS.every((arg, index) => agent.args[index] === arg);
+  const agentArgs = isLegacyCodexArgs ? ["--no-daemon"] : agent.args.map((arg) => interpolate(arg, vars));
   const configuredArgs = buildModelEffortArgs(agent.cmd, {
-    model: agent.model, effort: agent.effort, args: agent.args.map((arg) => interpolate(arg, vars)),
+    model: agent.model, effort: agent.effort, args: agentArgs,
   });
   const agentEnv = Object.fromEntries(
     Object.entries(agent.env ?? {}).map(([key, value]) => [key, interpolate(value, vars)]),
   );
   const launchEnv = { ...env, ...agentEnv };
-  const cli = cliName(agent.cmd);
-  const mcpPrefix = "mcp_servers.herdr-lead";
-  const mcpArgs = [];
-  if (cli === "codex" && ![...configuredArgs, ...extraArgs].some((arg) => arg.includes(mcpPrefix))) {
-    const mcpConfig = {
-      command: resolveHerdrLeadBin({ herdrLeadBin, env: launchEnv, homeDir }),
-      args: ["mcp"],
-      env_vars: ["HERDR_ROLE", "HC_TERMINAL_ID", "HERDR_TARGET_DIR", "HERDR_LEAD_WORKSPACE", "HERDR_LEAD_AGENT"],
-      tool_timeout_sec: 600,
-    };
-    for (const [key, value] of Object.entries(mcpConfig)) {
-      mcpArgs.push("-c", mcpPrefix + "." + key + "=" + JSON.stringify(value));
-    }
-  }
-  const args = [...configuredArgs, ...mcpArgs, ...extraArgs];
+  const args = cli === "codex"
+    ? buildCodexLeadArgs(configuredArgs, extraArgs, { herdrLeadBin, env: launchEnv, homeDir })
+    : [...configuredArgs, ...extraArgs];
   if (agentKey === "agy" || cli === "agy") assertNoAgyAgentFlag(args);
 
   return {

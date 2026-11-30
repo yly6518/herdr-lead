@@ -27,7 +27,11 @@ flowchart LR
     L -->|wait 等状态 · read 取本轮输出| W
 ```
 
-启动器先将调用目录（或 `--target`）保存到 `HERDR_TARGET_DIR`，再切换到 `~/.config/herdr-lead/workspace`，设置 `HERDR_ROLE=lead`、`HERDR_LEAD_WORKSPACE` 和 `HERDR_LEAD_AGENT`。agy、codex、claude 配置通过 `--add-dir` 加入目标目录，Codex 另带 `--no-daemon`。Worker 直接从业务目录启动，通常只加载业务侧项目规则。目录布局解决角色串用；同一系统账号的文件权限、用户级 skills 和 hc 控制权仍然共享，`--add-dir` 本身也不强制只读。
+启动器先将调用目录（或 `--target`）保存到 `HERDR_TARGET_DIR`，再切换到 `~/.config/herdr-lead/workspace`，设置 `HERDR_ROLE=lead`、`HERDR_LEAD_WORKSPACE` 和 `HERDR_LEAD_AGENT`。Worker 直接从业务目录启动，通常只加载业务侧项目规则。同一系统账号的文件权限、用户级 skills 和 hc 控制权仍然共享。
+
+Codex Lead 默认以 `--no-daemon -s workspace-write` 在 Lead 工作区启动。启动器默认只将 Lead 工作区作为项目可写根，交接笔记写入该工作区的 `notes/`。`$HERDR_TARGET_DIR` 只传递业务目录路径，业务目录位于沙箱可写根之外时保持只读。Codex 的 `--add-dir` 用于显式增加可写根。agy 和 Claude Code 的默认配置通过 `--add-dir` 接入业务目录，访问范围由各自的 CLI 决定。
+
+用 `herdr-lead codex -- -s read-only` 可以把本次 Lead 会话改为只读。用 `herdr-lead codex -- resume` 恢复会话时，沙箱权限由 Codex 处理，启动器继续传入 Lead MCP 配置。使用内置 `codex` 入口时，若本机 `~/.config/herdr-lead/agents.json` 仍使用旧版出厂参数 `["--no-daemon", "--add-dir", "{target_dir}"]`，启动器会在运行时将这组参数映射为 `["--no-daemon"]`。
 
 ## 快速开始
 
@@ -145,6 +149,15 @@ Lead 优先复用当前 Space、目标项目或 worktree 中角色及配置匹�
 herdr-lead workers --json
 herdr-lead spawn --tier default --model gpt-6.2-astra --effort medium --task '核对分页接口的返回字段' --dry-run
 ```
+
+### 本机沙箱与审批设置
+
+内置 Codex 档位默认启用文件系统沙箱，并通过 `-a never` 关闭交互式审批。需要调整时，Worker 参数写入 `~/.config/herdr-lead/workers.json` 的 `tiers.<档位>.args`，Lead 参数写入 `~/.config/herdr-lead/agents.json` 的 `agents.<名称>.args`。
+
+- Codex 的全权限参数可用 `["-s", "danger-full-access"]` 或 `["--yolo"]`。`--yolo` 同时跳过审批，Worker 只指定 `-s` 时仍默认带 `-a never`。
+- Antigravity（`agy`）和 Claude Code 可加入 `["--dangerously-skip-permissions"]` 跳过工具权限审批。文件系统沙箱由各 CLI 的沙箱设置控制。
+
+建议 `review` 档保留只读设置。Codex 的全权限参数会解除文件系统沙箱限制。
 
 ## CLI 适配分级
 
