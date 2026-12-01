@@ -3,20 +3,23 @@ import { statSync } from "node:fs";
 import { constants, homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { expandHome, loadAgentsConfig, loadWorkersConfig, WORKER_PLACEMENTS } from "../src/config.mjs";
+import {
+  expandHome, initTeamConfig, loadAgentsConfig, loadTeamConfig, loadWorkersConfig, WORKER_PLACEMENTS,
+} from "../src/config.mjs";
 import { isCommandInstalled, installLead, uninstallLead } from "../src/install.mjs";
 import { launchLead, resolveLaunchSpec } from "../src/launcher.mjs";
 import { rebalanceTabLayout } from "../src/layout.mjs";
 import { runMcpServer } from "../src/mcp.mjs";
 import {
   getLeadContext, interruptWorker, LEAD_ENV_KEYS, readWorker, resolveWorkerSpawnSpec,
-  sendToWorker, spawnWorker, waitWorkers,
+  sendToWorker, spawnTeamWorker, waitWorkers,
 } from "../src/worker.mjs";
 
 const HELP = "Usage:\n" +
   "  herdr-lead list\n" +
   "  herdr-lead workers [--json]\n" +
-  "  herdr-lead spawn [--tier <name>] [--model <m>] [--effort <e>] [--place pane|tab|peek]\n" +
+  "  herdr-lead team [init] [--cwd <dir>] [--force] [--json]\n" +
+  "  herdr-lead spawn [--duty <name>] [--tier <name>] [--model <m>] [--effort <e>] [--place pane|tab|peek]\n" +
   "                   [--cwd <dir>] [--space <id>] [--tab <id>] [--parent <id>] [--task <text>]\n" +
   "                   [--json] [--dry-run] [-- <extra-args...>]\n" +
   "  herdr-lead wait [<terminal>] [--children any|all] [--timeout <sec>] [--lead <id>] [--json]\n" +
@@ -151,13 +154,45 @@ function exitWithResult({ code, signal }) {
   }
 }
 
+function runTeam(args) {
+  const init = args[0] === "init";
+  const allowed = { "--cwd": "value", "--json": "flag" };
+  if (init) allowed["--force"] = "flag";
+  const { options } = readOptions(init ? args.slice(1) : args, allowed);
+  const cwd = options["--cwd"];
+  if (init) {
+    const configPath = initTeamConfig({
+      repoRoot, cwd: expandHome(cwd ?? process.cwd(), homeDir), force: options["--force"],
+    });
+    console.log(options["--json"] ? JSON.stringify({ configPath }) : configPath);
+    return;
+  }
+  const team = loadTeamConfig({
+    repoRoot, homeDir, cwd, targetDir: process.env.HERDR_TARGET_DIR, workersConfig: loadWorkersConfig({ repoRoot, homeDir }),
+  });
+  if (options["--json"]) {
+    console.log(JSON.stringify(team, null, 2));
+    return;
+  }
+  console.log("Team: " + team.teamRoot + " (" + team.source + ", " + team.configPath + ")");
+  console.log("Max workers: " + team.maxWorkers);
+  for (const [name, duty] of Object.entries(team.duties)) {
+    console.log([name, "slots=" + duty.slots, "tier=" + duty.tier, "allowed=" + duty.allowedTiers.join(","),
+      "fallback=" + (duty.fallback.join(",") || "-"), duty.when ?? ""].join("\t"));
+  }
+  if (team.guidePath) console.log("Guide: " + team.guidePath);
+}
+
 async function runWorker(args) {
   const { options, extraArgs } = readOptions(args, {
-    "--tier": "value", "--model": "value", "--effort": "value", "--place": "value",
+    "--duty": "value", "--tier": "value", "--model": "value", "--effort": "value", "--place": "value",
     "--cwd": "value", "--space": "value", "--tab": "value", "--parent": "value",
     "--task": "text", "--dry-run": "flag", "--json": "flag",
   }, true);
   const config = loadWorkersConfig({ repoRoot, homeDir });
+  const team = loadTeamConfig({
+    repoRoot, homeDir, workersConfig: config, cwd: options["--cwd"], targetDir: process.env.HERDR_TARGET_DIR,
+  });
   const place = options["--place"] ?? config.defaultPlacement;
   let spaceId = options["--space"];
   let tabId = options["--tab"];
@@ -176,7 +211,7 @@ async function runWorker(args) {
 
   const shouldRebalance = place === "pane" && !options["--dry-run"];
   const spec = resolveWorkerSpawnSpec({
-    config,
+    config, teamConfig: team, duty: options["--duty"],
     tier: options["--tier"],
     model: options["--model"],
     effort: options["--effort"],
@@ -196,13 +231,13 @@ async function runWorker(args) {
     return;
   }
   if (!shouldRebalance) {
-    exitWithResult(await spawnWorker(spec));
+    exitWithResult(await spawnTeamWorker(spec, team));
     return;
   }
 
   let started;
   try {
-    started = await spawnWorker(spec, { capture: true });
+    started = await spawnTeamWorker(spec, team, { capture: true });
   } catch (error) {
     const cause = error.cause;
     if (!Number.isInteger(cause?.code) && !cause?.signal) throw error;
@@ -300,6 +335,7 @@ async function main([command, ...args]) {
   }
 
   if (command === "workers") return listWorkers(args);
+  if (command === "team") return runTeam(args);
   if (command === "spawn") return runWorker(args);
   if (command === "rebalance") return runRebalance(args);
   if (Object.hasOwn(CONTROL_OPTIONS, command)) return runControl(command, args);

@@ -7,8 +7,8 @@ import { tmpdir } from "node:os";
 import { delimiter, dirname, join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
-import { loadWorkersConfig } from "../src/config.mjs";
-import { LEAD_ENV_KEYS, readTerminalLabels, resolveHcBin, resolveWorkerSpawnSpec, spawnWorker } from "../src/worker.mjs";
+import { loadTeamConfig, loadWorkersConfig } from "../src/config.mjs";
+import { LEAD_ENV_KEYS, readTerminalLabels, resolveHcBin, resolveWorkerSpawnSpec, spawnTeamWorker, spawnWorker } from "../src/worker.mjs";
 
 const repoRoot = fileURLToPath(new URL("../", import.meta.url));
 const readJson = (path) => JSON.parse(readFileSync(path, "utf8"));
@@ -30,6 +30,7 @@ function cliFixture(t) {
   mkdirSync(binDir);
   for (const dir of ["bin", "src"]) cpSync(join(repoRoot, dir), join(cliRoot, dir), { recursive: true });
   copyFileSync(join(repoRoot, "workers.json"), join(cliRoot, "workers.json"));
+  copyFileSync(join(repoRoot, "team.json"), join(cliRoot, "team.json"));
 
   const hcBin = join(binDir, "hc");
   const trace = join(root, "hc-run.json");
@@ -45,14 +46,23 @@ function cliFixture(t) {
     'const fs = require("node:fs");',
     'const argv = process.argv.slice(2);',
     'if (argv[0] === "get") {',
+    '  if (process.env.HC_MODE === "named") {',
+    '    const last = JSON.parse(fs.readFileSync(process.env.HC_TRACE)).argv;',
+    '    if (![last[last.indexOf("--name") + 1], "t-native"].includes(argv[1])) process.exit(41);',
+    '    console.log(JSON.stringify({ address: "t-native", state: "live" })); process.exit(0);',
+    '  }',
     '  if (JSON.stringify(argv) !== JSON.stringify(["get", "t-lead", "--json"])) process.exit(41);',
     '  if (process.env.HC_MODE === "error") { console.error("terminal not found"); process.exit(3); }',
     '  if (process.env.HC_MODE === "invalid") { console.log("not json"); process.exit(0); }',
     '  if (process.env.HC_MODE === "no-labels") { console.log(JSON.stringify({ labels: {} })); process.exit(0); }',
     '  console.log(JSON.stringify({ labels: { "herdr.space": "auto-space", "herdr.tab": "auto-tab" } }));',
+    '} else if (argv[0] === "ls") {',
+    '  if (process.env.HC_MODE === "ls-error") { console.error("quota snapshot unavailable"); process.exit(3); }',
+    '  console.log(JSON.stringify({ terminals: JSON.parse(process.env.HC_WORKERS || "[]") }));',
     '} else if (argv[0] === "run") {',
     '  const lead = Object.keys(process.env).filter(key => /^HERDR_(ROLE|TARGET_DIR|LEAD_WORKSPACE|LEAD_AGENT)$/.test(key));',
     '  fs.writeFileSync(process.env.HC_TRACE, JSON.stringify({ argv, lead, workdir: process.env.WORKDIR }));',
+    '  if (process.env.HC_MODE === "named") process.exit(0);',
     '  if (process.env.HC_MODE === "signal") process.kill(process.pid, "SIGTERM");',
     '  if (argv.includes("--json")) { console.log(JSON.stringify({ address: "t-spawned" })); process.exit(0); }',
     '  process.exit(27);',
@@ -185,6 +195,7 @@ test("worker placement sets the layout, parent policy, and target cwd", (t) => {
     "run", "--bg", "--outlive-parent", "--no-notify", "--json", "--parent", "t-lead", "--cwd", target,
     "--label", "herdr.space=sp", "--label", "herdr.tab=tb",
     "--label", "herdr.worker_tier=default", "--label", "herdr.worker_role=write", "--label", "herdr.worker_cli=codex",
+    "--label", "herdr.worker_can_write=true",
     "--label", "herdr.worker_model=gpt-6.2-sol", "--label", "herdr.worker_effort=max",
     "--", "codex", "--no-daemon", "-m", "gpt-6.2-sol", "-c", 'model_reasoning_effort="max"',
     "-s", "workspace-write", "-a", "never",
@@ -327,6 +338,7 @@ test("worker spawn forwards argv, sanitized env, and hc exit status", async (t) 
   const config = loadWorkersConfig({ repoRoot, homeDir: f.homeDir });
   const inherited = { HERDR_TARGET_DIR: target, HERDR_LEAD_AGENT: "agy" };
   const spec = resolveWorkerSpawnSpec({
+    teamConfig: loadTeamConfig({ repoRoot, workersConfig: config, targetDir: target }),
     config, tier: "deep", place: "peek", spaceId: "sp", env: { ...f.env, ...inherited },
   });
   assert.deepEqual(await spawnWorker(spec, { hcBin: f.hcBin }), { code: 27, signal: null });
@@ -338,7 +350,12 @@ test("worker spawn forwards argv, sanitized env, and hc exit status", async (t) 
 
   const result = f.run(["spawn", "--tier", "deep", "--place", "peek", "--space", "sp"], inherited);
   assert.equal(result.status, 27, result.stderr);
-  assert.deepEqual(readJson(f.trace), { argv: spec.hcArgs, lead: [], workdir: target });
+  const trace = readJson(f.trace);
+  const lookupName = trace.argv[2];
+  assert.match(lookupName, /^worker-[a-f0-9]{24}$/);
+  assert.deepEqual(trace, {
+    argv: ["run", "--name", lookupName, ...spec.hcArgs.slice(1)], lead: [], workdir: target,
+  });
 });
 
 test("hc discovery falls back to the executable in the user's local bin", (t) => {
@@ -354,6 +371,20 @@ test("hc discovery falls back to the executable in the user's local bin", (t) =>
   assert.equal(resolveHcBin({ ...opts, env: f.env, hcBin: "override-hc" }), "override-hc");
 });
 
+test("native background launches can reconcile an unlisted seat without capturing terminal output", async (t) => {
+  const f = cliFixture(t);
+  const config = loadWorkersConfig({ repoRoot, homeDir: f.homeDir });
+  const team = loadTeamConfig({ repoRoot, workersConfig: config, cwd: f.root });
+  team.maxWorkers = 1;
+  const spec = resolveWorkerSpawnSpec({
+    config, teamConfig: team, cwd: f.root, spaceId: "native", place: "peek", homeDir: f.homeDir,
+    env: { ...f.env, HC_MODE: "named" },
+  });
+  assert.deepEqual(await spawnTeamWorker(spec, team), { code: 0, signal: null });
+  await assert.rejects(spawnTeamWorker(spec, team), /maxWorkers 1\/1/);
+  await assert.rejects(spawnTeamWorker(spec, team), /maxWorkers 1\/1/);
+});
+
 test("CLI spawn --json binds an explicit parent and returns the new address", (t) => {
   const f = cliFixture(t);
   const result = f.run(["spawn", "--tier", "review", "--parent", "t-lead", "--json"]);
@@ -364,4 +395,24 @@ test("CLI spawn --json binds an explicit parent and returns the new address", (t
   assert.ok(argv.includes("herdr.worker_role=review"));
   assert.ok(argv.includes("herdr.tab=auto-tab"));
   assert.ok(argv.includes("--json"));
+});
+
+test("CLI enforces the Space limit including legacy windows on non-preview launches", (t) => {
+  const f = cliFixture(t);
+  const occupants = Array.from({ length: 4 }, (_, index) => ({
+    address: "t-" + index, state: "live", status: "idle",
+    labels: { "herdr.space": "sp", "herdr.worker_tier": "review", "herdr.worker_role": "review" },
+  }));
+  const args = ["spawn", "--duty", "coder", "--place", "peek", "--space", "sp"];
+  const overrides = { HC_WORKERS: JSON.stringify(occupants) };
+  const preview = f.run([...args, "--dry-run"], overrides);
+  assert.equal(preview.status, 0, preview.stderr);
+  assert.equal(JSON.parse(preview.stdout).labels["herdr.worker_duty"], "coder");
+  const result = f.run(args, overrides);
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /maxWorkers 4\/4.*Wait for an idle Worker/);
+  const unavailable = f.run(args, { HC_MODE: "ls-error" });
+  assert.notEqual(unavailable.status, 0);
+  assert.match(unavailable.stderr, /quota snapshot unavailable/);
+  assert.throws(() => readJson(f.trace), { code: "ENOENT" });
 });

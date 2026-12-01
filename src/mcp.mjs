@@ -1,12 +1,12 @@
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { createInterface } from "node:readline";
-import { isRecord, loadWorkersConfig, readJson, WORKER_PLACEMENTS, WORKER_ROLES } from "./config.mjs";
+import { expandHome, isRecord, loadTeamConfig, loadWorkersConfig, readJson, WORKER_PLACEMENTS, WORKER_ROLES } from "./config.mjs";
 import { isCommandInstalled } from "./launcher.mjs";
 import { rebalanceTabLayout } from "./layout.mjs";
 import {
-  getLeadContext, interruptWorker, listSpaceTerminals, readWorker, resolveHcBin,
-  resolveWorkerSpawnSpec, sendToWorker, spawnWorker, waitWorkers,
+  getLeadContext, interruptWorker, listTeamTerminals, readWorker, resolveHcBin,
+  resolveWorkerSpawnSpec, sendToWorker, spawnTeamWorker, summarizeTeam, waitWorkers,
 } from "./worker.mjs";
 
 const DEFAULT_PROTOCOL_VERSION = "2024-11-05";
@@ -27,11 +27,11 @@ function tool(name, description, properties = {}, required = []) {
 
 const tools = [
   tool("herdr_get_lead_context", "Resolve the Lead's terminal, Space, Tab and target directory."),
-  tool("herdr_list_workers", "List configured Worker tiers and Worker terminals in the Lead's Space.", {
-    tier: id, role: { ...id, enum: WORKER_ROLES }, all: flag,
+  tool("herdr_list_workers", "List Worker tiers, terminals, team quotas and idle candidates in the Lead's Space.", {
+    tier: id, role: { ...id, enum: WORKER_ROLES }, duty: id, cwd: id, all: flag,
   }),
   tool("herdr_spawn_worker", "Start a child Worker in the Lead's Space.", {
-    tier: id, model: id, effort: id, place: { ...id, enum: WORKER_PLACEMENTS }, cwd: id, task: text,
+    tier: id, duty: id, model: id, effort: id, place: { ...id, enum: WORKER_PLACEMENTS }, cwd: id, task: text,
   }),
   tool("herdr_wait_workers", "Wait for a Worker or for the Lead's children to change state.", {
     terminal: id, children: { ...id, enum: ["any", "all"] }, timeout: count,
@@ -122,6 +122,7 @@ function createTools({ repoRoot, homeDir, env, hcBin }) {
         };
       case "herdr_list_workers": {
         const config = loadWorkersConfig({ repoRoot, homeDir });
+        const team = loadTeamConfig({ repoRoot, workersConfig: config, homeDir, cwd: args.cwd, targetDir: lead.targetDir });
         const tiers = Object.fromEntries(Object.entries(config.tiers)
           .filter(([key, { role }]) => (
             (args.tier === undefined || key === args.tier) &&
@@ -131,22 +132,29 @@ function createTools({ repoRoot, homeDir, env, hcBin }) {
             key,
             { role, cmd, model: model ?? null, effort: effort ?? null, installed: isCommandInstalled(cmd, env.PATH), when },
           ]));
-        const terminals = await listSpaceTerminals({
-          ...opts, spaceId: lead.spaceId, tier: args.tier, role: args.role, all: args.all,
-        });
-        const workers = terminals.filter((terminal) => Boolean(terminal.labels["herdr.worker_tier"]));
-        return { defaultTier: config.defaultTier, defaultPlacement: config.defaultPlacement, tiers, workers };
+        const terminals = await listTeamTerminals(lead.spaceId, opts);
+        const targetCwd = resolve(expandHome(args.cwd ?? lead.targetDir ?? process.cwd(), homeDir));
+        const workers = terminals.filter(({ labels, state }) => labels["herdr.worker_tier"] &&
+          (args.all || state !== "finished") &&
+          (args.tier === undefined || args.tier === labels["herdr.worker_tier"]) &&
+          (args.role === undefined || args.role === labels["herdr.worker_role"]) &&
+          (args.duty === undefined || args.duty === labels["herdr.worker_duty"]));
+        return {
+          defaultTier: config.defaultTier, defaultPlacement: config.defaultPlacement, tiers, workers,
+          team: summarizeTeam(team, config, terminals, targetCwd),
+        };
       }
       case "herdr_spawn_worker": {
         const config = loadWorkersConfig({ repoRoot, homeDir });
+        const team = loadTeamConfig({ repoRoot, workersConfig: config, homeDir, cwd: args.cwd, targetDir: lead.targetDir });
         const place = args.place ?? config.defaultPlacement;
         const spec = resolveWorkerSpawnSpec({
-          ...opts, config, tier: args.tier, model: args.model, effort: args.effort, place,
+          ...opts, config, teamConfig: team, duty: args.duty, tier: args.tier, model: args.model, effort: args.effort, place,
           cwd: args.cwd, task: args.task, spaceId: lead.spaceId,
           tabId: place === "pane" ? lead.tabId : undefined,
           parentTerminalId: lead.terminalId, json: true,
         });
-        const started = await spawnWorker(spec, { capture: true });
+        const started = await spawnTeamWorker(spec, team, { ...opts, capture: true });
         if (typeof started.address !== "string" || !started.address || started.address.includes("/")) {
           throw new Error("Expected a local terminal address from hc run.");
         }
@@ -160,6 +168,7 @@ function createTools({ repoRoot, homeDir, env, hcBin }) {
         return {
           address: started.address, cwd: spec.cwd, tier: spec.tier, role: spec.role,
           place: spec.place, labels: spec.labels,
+          ...(spec.duty === undefined ? {} : { duty: spec.duty }), team_id: team.teamId,
           ...(started.first_message ? { first_message: started.first_message } : {}),
         };
       }

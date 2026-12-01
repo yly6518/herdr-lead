@@ -1,17 +1,23 @@
 import { execFile, spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { homedir } from "node:os";
-import { basename, join, resolve } from "node:path";
+import { basename, isAbsolute, join, relative, resolve } from "node:path";
 import { promisify } from "node:util";
-import { expandHome, interpolate, isRecord, WORKER_PLACEMENTS, WORKER_ROLES } from "./config.mjs";
+import { canonicalPath, expandHome, interpolate, isRecord, isWithinDirectory, WORKER_PLACEMENTS, WORKER_ROLES } from "./config.mjs";
 import {
   assertNoAgyAgentFlag, buildModelEffortArgs, buildWorkerRoleArgs, cliName, findExecutable, spawnWithSignals,
+  workerCanWrite, workerWriteCapability,
 } from "./launcher.mjs";
 
 const exec = promisify(execFile);
 const MAX_BUFFER = 8 * 1024 * 1024;
 const LOOKUP_TIMEOUT = 5_000;
 const pendingSends = new Set();
+const spaceLaunches = new Map();
+const unlistedWorkers = new Map();
+const WRITE_CAPABILITY = "herdr.worker_can_write";
+const launchWriteEvidence = Symbol("launchWriteEvidence");
+const CODEX_TRANSCRIPT_TIP = /^[ \t]*└[ \t]+Tip:[ \t]+Press[ \t]+⌃t[ \t]+to[ \t]+open[ \t]+the[ \t]+full[ \t]+transcript\.?[ \t]*$/im;
 
 export const LEAD_ENV_KEYS = Object.freeze([
   "HERDR_ROLE", "HERDR_TARGET_DIR", "HERDR_LEAD_WORKSPACE", "HERDR_LEAD_AGENT",
@@ -132,7 +138,7 @@ export async function getLeadContext(leadTerminalId, opts = {}) {
   };
 }
 
-export async function listSpaceTerminals({ spaceId, tier, role, all = false, ...opts }) {
+export async function listSpaceTerminals({ spaceId, tier, role, all = false, strict = false, ...opts }) {
   if (typeof spaceId !== "string" || !spaceId.trim()) throw new Error("Expected a nonempty Space ID.");
   if (opts.expectedSpaceId !== undefined && spaceId !== opts.expectedSpaceId) {
     throw new Error("Cannot list terminals outside the expected Space " + opts.expectedSpaceId + ".");
@@ -148,14 +154,27 @@ export async function listSpaceTerminals({ spaceId, tier, role, all = false, ...
   if (!Array.isArray(value.terminals)) throw new Error("Expected a terminals array from hc ls.");
 
   const terminals = await Promise.all(value.terminals.map(async (row) => {
-    if (!isRecord(row) || typeof row.address !== "string") return undefined;
+    if (!isRecord(row) || typeof row.address !== "string") {
+      if (strict) throw new Error("Invalid terminal in hc ls quota snapshot.");
+      return undefined;
+    }
     if (opts.localOnly && row.address.includes("/")) return undefined;
     let labels = row.labels;
     if (!isRecord(labels)) {
       try {
-        ({ labels } = await getTerminal(row.address, { ...opts, expectedSpaceId: spaceId }));
-      } catch {
-        // The record may have disappeared or moved between ls and get.
+        const detail = await getTerminal(row.address, { ...opts, expectedSpaceId: undefined });
+        labels = detail.labels;
+        if (strict && !isRecord(labels)) throw new Error("Missing terminal labels in hc quota snapshot for " + row.address);
+        const command = detail.foreground?.argv?.[0] ?? detail.foreground?.name ?? detail.argv?.[0];
+        const canWrite = hasWriteEvidence(detail);
+        row = {
+          ...row, state: detail.state ?? row.state, status: row.status ?? detail.status,
+          cwd: row.cwd ?? detail.cwd, foreground: row.foreground ?? (command ? { name: command } : undefined),
+          canWrite, [launchWriteEvidence]: canWrite,
+        };
+      } catch (error) {
+        if (strict && !terminalNotFound(error)) throw error;
+        // A terminal can disappear between ls and get.
         return undefined;
       }
     }
@@ -173,7 +192,9 @@ function requireLayoutId(value, place, label) {
 
 export function resolveWorkerSpawnSpec({
   config,
-  tier = config.defaultTier,
+  tier,
+  duty,
+  teamConfig,
   model,
   effort,
   place = config.defaultPlacement,
@@ -189,6 +210,18 @@ export function resolveWorkerSpawnSpec({
   json = false,
   hcBin,
 }) {
+  if (duty !== undefined) {
+    if (!teamConfig || !Object.hasOwn(teamConfig.duties, duty)) throw new Error("Unknown team duty " + duty);
+    const position = teamConfig.duties[duty];
+    if (tier === undefined) tier = position.tier;
+    if (!position.allowedTiers.includes(tier)) throw new Error("Tier " + tier + " is not allowed for duty " + duty);
+  } else {
+    if (tier === undefined) tier = config.defaultTier;
+    if (teamConfig) {
+      const matches = Object.keys(teamConfig.duties).filter((name) => teamConfig.duties[name].allowedTiers.includes(tier));
+      if (matches.length === 1) duty = matches[0];
+    }
+  }
   if (!Object.hasOwn(config.tiers, tier)) {
     throw new Error("Unknown worker tier " + JSON.stringify(tier) + ". Run herdr-lead workers.");
   }
@@ -222,7 +255,10 @@ export function resolveWorkerSpawnSpec({
   if (place !== "peek") labels["herdr.tab"] = tabId;
   labels["herdr.worker_tier"] = tier;
   labels["herdr.worker_role"] = role;
+  if (duty !== undefined) labels["herdr.worker_duty"] = duty;
+  if (teamConfig?.teamId) labels["herdr.team_id"] = teamConfig.teamId;
   labels["herdr.worker_cli"] = basename(workerCmd);
+  labels[WRITE_CAPABILITY] = role === "review" ? "false" : workerWriteCapability(workerCmd, workerArgs);
   if (model != null) labels["herdr.worker_model"] = model;
   if (effort != null) labels["herdr.worker_effort"] = effort;
 
@@ -244,7 +280,8 @@ export function resolveWorkerSpawnSpec({
   }
 
   return {
-    tier, role, place, cwd: targetCwd, labels, hcCmd: resolveHcBin({ hcBin, env, homeDir }),
+    tier, ...(duty === undefined ? {} : { duty }), role, requestedRole: role, place, cwd: targetCwd, labels,
+    hcCmd: resolveHcBin({ hcBin, env, homeDir }),
     hcArgs, workerCmd, workerArgs, env: spawnEnv, strippedEnv: LEAD_ENV_KEYS,
   };
 }
@@ -252,6 +289,178 @@ export function resolveWorkerSpawnSpec({
 export function spawnWorker(spec, { hcBin = spec.hcCmd, capture = false } = {}) {
   if (capture) return runHcJson(spec.hcArgs, { hcBin, env: spec.env });
   return spawnWithSignals(hcBin, spec.hcArgs, { env: spec.env });
+}
+
+function liveWorkers(terminals) {
+  return terminals.filter(({ state, labels }) => state !== "finished" && labels && Object.hasOwn(labels, "herdr.worker_tier"));
+}
+
+function workerDirectory(terminal) {
+  if (typeof terminal.cwd !== "string" || !isAbsolute(terminal.cwd)) return undefined;
+  try {
+    return canonicalPath(resolve(terminal.cwd));
+  } catch {
+    // An inaccessible worktree cannot establish the worker's identity for reuse.
+    return undefined;
+  }
+}
+
+function sameTeam(terminal, team) {
+  const id = terminal.labels["herdr.team_id"];
+  if (id) return id === team.teamId;
+  const dir = workerDirectory(terminal);
+  return dir !== undefined && isWithinDirectory(canonicalPath(team.teamRoot), dir);
+}
+
+function isIdleWorker(worker) {
+  const status = worker.status?.state ?? worker.status;
+  return (status === "idle" || status === "done") && !terminalIsShell(worker);
+}
+
+function hasWriteEvidence(worker) {
+  if (worker.labels?.["herdr.worker_role"] !== "write") return false;
+  if (Object.hasOwn(worker.labels, WRITE_CAPABILITY)) return worker.labels[WRITE_CAPABILITY] === "true";
+  // listSpaceTerminals computes this from hc get without exporting the launch argv in MCP output.
+  if (worker[launchWriteEvidence] !== undefined) return worker[launchWriteEvidence];
+  // Older role labels describe only the configured tier. Use the launch argv if hc retained it.
+  const argv = worker.argv;
+  return Array.isArray(argv) && argv.length > 0 && argv.every((arg) => typeof arg === "string") &&
+    workerCanWrite(argv[0], argv.slice(1));
+}
+
+function reuseCandidates(team, members, { duty, tier, role, cwd }) {
+  const target = canonicalPath(resolve(cwd));
+  const ready = members.filter((worker) => {
+    if (worker.labels["herdr.worker_role"] !== role || !isIdleWorker(worker)) return false;
+    if (role === "write" && !hasWriteEvidence(worker)) return false;
+    const dir = workerDirectory(worker);
+    return dir !== undefined && relative(target, dir) === "";
+  });
+  const forDuty = (name) => ready
+    .filter(({ labels }) => name === undefined
+      ? labels["herdr.worker_tier"] === tier
+      : labels["herdr.worker_duty"] === name)
+    .map(({ address, labels }) => ({
+      address, duty: labels["herdr.worker_duty"] ?? null, tier: labels["herdr.worker_tier"], role,
+    }));
+  return {
+    idleCandidates: forDuty(duty),
+    fallbackCandidates: duty === undefined ? [] : team.duties[duty].fallback.flatMap(forDuty),
+  };
+}
+
+export function summarizeTeam(team, workersConfig, terminals, cwd = team.teamRoot) {
+  const live = liveWorkers(terminals);
+  const members = live.filter((worker) => sameTeam(worker, team));
+  const duties = Object.fromEntries(Object.entries(team.duties).map(([name, duty]) => {
+    const occupants = members.filter(({ labels }) => labels["herdr.worker_duty"] === name);
+    const candidates = reuseCandidates(team, members, { duty: name, tier: duty.tier, role: workersConfig.tiers[duty.tier].role, cwd });
+    return [name, {
+      ...duty, liveWorkers: occupants.length, remainingSlots: Math.max(0, duty.slots - occupants.length),
+      idleWorkers: occupants.filter(isIdleWorker).length, ...candidates,
+    }];
+  }));
+  return { ...team, duties, liveWorkers: live.length, remainingSlots: Math.max(0, team.maxWorkers - live.length) };
+}
+
+function checkWorkerQuota(spec, team, terminals) {
+  const live = liveWorkers(terminals);
+  const members = live.filter((worker) => sameTeam(worker, team));
+  const limits = [];
+  if (live.length >= team.maxWorkers) limits.push("maxWorkers " + live.length + "/" + team.maxWorkers);
+  if (spec.duty !== undefined) {
+    const occupied = members.filter(({ labels }) => labels["herdr.worker_duty"] === spec.duty).length;
+    const { slots } = team.duties[spec.duty];
+    if (occupied >= slots) limits.push(spec.duty + " slots " + occupied + "/" + slots);
+  }
+  if (!limits.length) return;
+  const { idleCandidates, fallbackCandidates } = reuseCandidates(team, members, {
+    duty: spec.duty, tier: spec.tier, role: spec.role, cwd: spec.cwd,
+  });
+  const describe = (list) => list.map(({ address, duty, tier }) => address + " (" + (duty ?? tier) + ")").join(", ") || "none";
+  const wait = idleCandidates.length || fallbackCandidates.length ? "" : " Wait for an idle Worker.";
+  throw new Error("Worker quota reached: " + limits.join(", ") + ". Reuse: " + describe(idleCandidates) +
+    ". Fallback: " + describe(fallbackCandidates) + "." + wait);
+}
+
+async function withSpaceLock(spaceId, operation) {
+  const previous = spaceLaunches.get(spaceId) ?? Promise.resolve();
+  const next = previous.then(operation);
+  const tail = next.catch(() => {});
+  spaceLaunches.set(spaceId, tail);
+  try {
+    return await next;
+  } finally {
+    if (spaceLaunches.get(spaceId) === tail) spaceLaunches.delete(spaceId);
+  }
+}
+
+function terminalNotFound(error) {
+  try {
+    return JSON.parse(error.cause?.stderr).error?.kind === "not_found";
+  } catch {
+    return false;
+  }
+}
+
+async function quotaSnapshot(spaceId, opts) {
+  const rows = await listSpaceTerminals({ ...opts, spaceId, all: true, strict: true, localOnly: true });
+  const pending = unlistedWorkers.get(spaceId);
+  if (!pending) return rows;
+  const visible = new Set(rows.flatMap(({ address, name }) => [address, name]));
+  for (const [id, reservation] of [...pending]) {
+    if (visible.has(id)) {
+      pending.delete(id);
+      continue;
+    }
+    let terminal;
+    try {
+      terminal = await getTerminal(id, { ...opts, localOnly: true, expectedSpaceId: undefined });
+    } catch (error) {
+      if (!terminalNotFound(error)) throw error;
+    }
+    const currentSpace = terminal?.labels?.["herdr.space"];
+    const moved = typeof currentSpace === "string" && currentSpace.length > 0 && currentSpace !== spaceId;
+    if (!terminal || terminal.state === "finished" || visible.has(terminal.address) || moved) {
+      pending.delete(id);
+    } else {
+      const { address = id, state, status, turn, cwd, labels } = terminal;
+      if (address !== id) {
+        pending.delete(id);
+        pending.set(address, reservation);
+      }
+      rows.push({
+        address, state, status, turn, cwd, labels: { ...reservation, ...labels },
+        foreground: { name: terminal.foreground?.argv?.[0] ?? terminal.foreground?.name ?? terminal.argv?.[0] },
+      });
+    }
+  }
+  if (!pending.size) unlistedWorkers.delete(spaceId);
+  return rows;
+}
+
+export function listTeamTerminals(spaceId, opts) {
+  return withSpaceLock(spaceId, () => quotaSnapshot(spaceId, opts));
+}
+
+export function spawnTeamWorker(spec, team, opts = {}) {
+  const spaceId = spec.labels["herdr.space"];
+  return withSpaceLock(spaceId, async () => {
+    const options = { ...opts, hcBin: opts.hcBin ?? spec.hcCmd, env: spec.env };
+    checkWorkerQuota(spec, team, await quotaSnapshot(spaceId, options));
+    // Streaming hc preserves its native output and exit status; reserve a unique lookup name
+    // because that path does not return an address to this process.
+    const name = opts.capture ? undefined : "worker-" + randomUUID().replaceAll("-", "").slice(0, 24);
+    const launchSpec = name ? { ...spec, hcArgs: ["run", "--name", name, ...spec.hcArgs.slice(1)] } : spec;
+    const result = await spawnWorker(launchSpec, options);
+    if (!opts.capture && result.code !== 0) return result;
+    const id = name ?? result.address;
+    requireTerminalId(id, true);
+    const pending = unlistedWorkers.get(spaceId) ?? new Map();
+    pending.set(id, spec.labels);
+    unlistedWorkers.set(spaceId, pending);
+    return result;
+  });
 }
 
 function nonnegativeInteger(value, label) {
@@ -316,9 +525,12 @@ export async function readWorker(terminalId, { lines = 80, ...opts } = {}) {
   const address = terminalAddress(terminal, terminalId, opts.localOnly);
   const { text } = await runHcJson(["read", address, "--lines", count, "--json"], opts);
   if (typeof text !== "string") throw new Error("Expected terminal text from hc read.");
+  const workerCli = terminal.labels?.["herdr.worker_cli"];
+  const codex = terminal.status?.app === "codex" || (typeof workerCli === "string" && cliName(workerCli) === "codex");
   return {
     terminal: address, state: terminal.state, status: terminal.status ?? null,
     turn: terminal.turn, labels: terminal.labels ?? {}, output: text,
+    ...(codex && CODEX_TRANSCRIPT_TIP.test(text) ? { collapsed: true } : {}),
   };
 }
 
@@ -340,6 +552,7 @@ export async function sendToWorker(terminalId, text, { requireWrite = false, ...
   const labels = terminal.labels ?? {};
   const review = (labels["herdr.worker_role"] ?? labels["herdr.worker_tier"]) === "review";
   if (requireWrite && review) throw new Error("Worker " + address + " has the review role and cannot receive a write task.");
+  if (requireWrite && !hasWriteEvidence(terminal)) throw new Error("Cannot verify write access for Worker " + address + ".");
   if (status !== "idle" && status !== "done") {
     throw new Error("Worker " + address + " is " + status + ". Send requires idle or done.");
   }

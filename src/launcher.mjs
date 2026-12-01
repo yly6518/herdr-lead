@@ -55,12 +55,15 @@ function normalizeAgyOption(arg) {
   return isOption(arg) && !arg.startsWith("--") ? "-" + arg : arg;
 }
 
-function findOptionIndices(args, optionsWithValue) {
+function findOptionIndices(args, optionsWithValue, onOperand) {
   const indices = [];
   for (let index = 0; index < args.length; index += 1) {
     const arg = args[index];
     if (arg === "--") break;
-    if (!isOption(arg)) continue;
+    if (!isOption(arg)) {
+      onOperand?.(arg);
+      continue;
+    }
     indices.push(index);
     // A required value can start with a dash. Attached values are part of the option token.
     if (optionsWithValue.has(arg)) index += 1;
@@ -111,6 +114,90 @@ function hasOption(args, ...options) {
   )));
 }
 
+function sandboxWriteCapability(value) {
+  if (value === "read-only") return "false";
+  if (value === "workspace-write" || value === "danger-full-access") return "true";
+  return "unknown";
+}
+
+function codexConfigWriteCapability(assignment = "") {
+  const equals = assignment.indexOf("=");
+  if (equals < 1) return "unknown";
+  const key = assignment.slice(0, equals).trim();
+  const root = /^(?:([\w-]+)|"([\w-]+)"|'([\w-]+)')\s*(\.|$)/.exec(key);
+  if (!root) return "unknown";
+  const name = root[1] ?? root[2] ?? root[3];
+  if (name === "sandbox_mode" && !root[4]) {
+    const value = assignment.slice(equals + 1).trim().replace(/^(["'])(.*?)\1$/, "$2");
+    return sandboxWriteCapability(value);
+  }
+  if (name.startsWith("sandbox") || ["permissions", "default_permissions", "profile", "profiles"].includes(name)) {
+    return "unknown";
+  }
+  // A different root (e.g. mcp_servers or plugins) does not set the session's sandbox.
+  return undefined;
+}
+
+function codexOptionWriteCapability(name, token, value) {
+  if (name === "-s" || name === "--sandbox") return sandboxWriteCapability(value);
+  if (name === "-c" || name === "--config") return codexConfigWriteCapability(value);
+  if (CODEX_SANDBOX_AND_APPROVAL_OPTIONS.includes(token)) return "true";
+  return SAFE_WORKER_OPTIONS.codex.has(name) ? undefined : "unknown";
+}
+
+export function workerWriteCapability(cmd, args) {
+  const cli = cliName(cmd);
+  const mode = WORKER_MODE_DEFAULTS.get(cli);
+  if (cli !== "codex" && !mode) return "unknown";
+  const tokens = cli === "agy" ? args.map(normalizeAgyOption) : args;
+  const takesValue = cli === "codex" ? CODEX_OPTIONS_WITH_VALUE :
+    cli === "agy" ? AGY_OPTIONS_WITH_VALUE : mode.optionsWithValue;
+  let sessionCommand = false;
+  const indices = findOptionIndices(tokens, takesValue, (arg) => {
+    if (cli === "agy" || (cli === "codex" && CODEX_NON_EXEC_COMMANDS.has(arg))) sessionCommand = true;
+  });
+  let writable = false;
+  let uncertain = sessionCommand;
+  for (const index of indices) {
+    const token = tokens[index];
+    const name = token.startsWith("--") ? token.split("=", 1)[0] : token.slice(0, 2);
+    const value = name === token ? args[index + 1] : token.slice(name.length).replace(/^=/, "");
+    if (cli === "codex") {
+      const capability = codexOptionWriteCapability(name, token, value);
+      if (capability === "false") return "false";
+      if (capability === "unknown") uncertain = true;
+      if (capability === "true") writable = true;
+    } else if (name === mode.option) {
+      if (value === "plan") return "false";
+      if (mode.writeModes.includes(value)) writable = true;
+      else uncertain = true;
+    } else if (name === SKIP_PERMISSIONS_OPTION) {
+      if (cli === "claude") {
+        if (token === name) writable = true;
+        else uncertain = true;
+      } else if (token !== name && !AGY_TRUE_VALUES.has(value) && !AGY_FALSE_VALUES.has(value)) {
+        uncertain = true;
+      }
+      // Go boolean flags can be repeated. Evaluate their final value below.
+    } else if (!SAFE_WORKER_OPTIONS[cli].has(name)) {
+      uncertain = true;
+    }
+  }
+  if (uncertain) return "unknown";
+  if (writable || (cli === "agy" && agySkipsPermissions(indices.map((index) => tokens[index])))) return "true";
+  return "unknown";
+}
+
+export function workerCanWrite(cmd, args) {
+  return workerWriteCapability(cmd, args) === "true";
+}
+
+const SAFE_WORKER_OPTIONS = {
+  codex: new Set(["--no-daemon", "-m", "--model", "-a", "--ask-for-approval", "-i", "--image", "--add-dir", "--search"]),
+  agy: new Set(["--model", "--effort", "--add-dir", "--i", "--p", "--print", "--prompt", "--prompt-interactive"]),
+  claude: new Set(["--model", "--effort", "--add-dir", "--append-system-prompt", "--system-prompt", "-n", "--name"]),
+};
+
 export function buildWorkerRoleArgs(cmd, { role, args = [] }) {
   const review = role === "review";
   const cli = cliName(cmd);
@@ -140,6 +227,7 @@ export function buildWorkerRoleArgs(cmd, { role, args = [] }) {
 
 const SKIP_PERMISSIONS_OPTION = "--dangerously-skip-permissions";
 const AGY_TRUE_VALUES = new Set(["1", "t", "T", "TRUE", "true", "True"]);
+const AGY_FALSE_VALUES = new Set(["0", "f", "F", "FALSE", "false", "False"]);
 const AGY_OPTIONS_WITH_VALUE = new Set([
   "--i", "--p", "--r", "--add-dir", "--agent", "--conversation", "--effort", "--input-format", "--json-schema",
   "--log-file", "--mode", "--model", "--output-format", "--print", "--print-timeout", "--project",
@@ -150,10 +238,12 @@ const WORKER_MODE_DEFAULTS = new Map([
   ["agy", {
     option: "--mode",
     write: "accept-edits",
+    writeModes: ["accept-edits", "auto"],
   }],
   ["claude", {
     option: "--permission-mode",
     write: "acceptEdits",
+    writeModes: ["acceptEdits", "auto", "bypassPermissions"],
     optionsWithValue: new Set([
       "-n", "--add-dir", "--agent", "--agents", "--allowedTools", "--allowed-tools", "--append-system-prompt",
       "--append-system-prompt-file", "--autocompact", "--betas", "--debug-file", "--disallowedTools",

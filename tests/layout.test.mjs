@@ -166,6 +166,8 @@ if (command === "get") {
   const address = args[0];
   if (address !== "t-lead" && address !== "t-foreign") process.exit(3);
   output({ address, labels: { "herdr.space": address === "t-lead" ? "sp1" : "sp2", "herdr.tab": "tab1" } });
+} else if (command === "ls") {
+  output({ terminals: [] });
 } else if (command === "run") {
   if (state().mode === "run-error") {
     console.error("hc mock could not start worker");
@@ -387,7 +389,9 @@ test("MCP pane spawn balances its tab while preserving the success payload", (t)
   const reply = JSON.parse(response.stdout);
   assert.equal(reply.id, 1);
   const result = JSON.parse(reply.result.content[0].text);
-  assert.deepEqual(Object.keys(result), ["address", "cwd", "tier", "role", "place", "labels"]);
+  assert.deepEqual(Object.keys(result), ["address", "cwd", "tier", "role", "place", "labels", "duty", "team_id"]);
+  assert.equal(result.duty, "coder");
+  assert.equal(result.team_id, result.labels["herdr.team_id"]);
   assert.equal(result.address, "t-new");
   assert.deepEqual(terminals(f.state().value.spaces[0].tabs[0].root), ["t-lead", "t-one", "t-two", "t-new"]);
 });

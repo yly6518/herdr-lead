@@ -1,0 +1,25 @@
+{
+  "version": 1,
+  "maxWorkers": 4,
+  "duties": {
+    "coder": {
+      "slots": 2,
+      "tier": "default",
+      "allowedTiers": ["fast", "default", "deep"],
+      "fallback": [],
+      "when": "功能开发、代码修改、测试与返修"
+    },
+    "pm": {
+      "slots": 1,
+      "tier": "review",
+      "fallback": ["reviewer"],
+      "when": "需求拆解、范围定界、方案讨论与调研（只读）"
+    },
+    "reviewer": {
+      "slots": 1,
+      "tier": "review",
+      "fallback": ["pm"],
+      "when": "独立只读代码与方案审查，不修改仓库"
+    }
+  }
+}

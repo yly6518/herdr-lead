@@ -9,7 +9,7 @@ description: Herdr 主理人按角色在当前 Space 派工，通过 wait 和 re
 
 1. 调用 `herdr_get_lead_context` 核对 Lead、Space、Tab 和目标项目，再用 `herdr_list_workers` 查候选。按本机档位配置选用 Worker；配置路径为 `~/.config/herdr-lead/workers.json`。
 2. 独立代码或方案审查、跨模块只读调查与根因分析优先用 `review`（`role=review`），复杂问题可覆盖模型或 effort。确认需要写入后再按改动选 `fast`（小修）、`default`（常规开发）或 `deep`（复杂修复或架构实现），三者均为 `role=write`。遵从用户指定的模型与档位，只读角色不得接写入任务。
-3. 仅复用同 Space、同项目或指定 worktree、处于 `idle` 或 `done` 且已收齐上轮输出的 Worker。核对角色、档位、CLI、模型和 effort，避开人工接管的终端。复用时由 Lead 调用 `herdr_send_worker`；无匹配者调用 `herdr_spawn_worker`。启动待机 Worker 时省略 `task`。
+3. 从 `herdr_list_workers` 的 `team` 读取生效的 `.herdr/team.json`、岗位配额和可选协作说明 `guidePath`（默认 `.herdr/team.md`）。先复用同 Space、同项目或指定 worktree、处于 `idle` 或 `done` 且已收齐输出的同岗位 Worker。核对角色、档位、CLI、模型和 effort，避开人工接管的终端。有空位时按需带 `duty` 启动，待机可省略 `task`。满员时不新开、不关窗，按 `fallback` 顺序用 `herdr_send_worker` 将任务交给最近的合格空闲岗，保留原岗位标签，无人可接则等待。写任务设置 `require_write: true`，独立审查避开原写入窗。
 4. 任务写明目标、独占文件、接口和验收命令。并行任务各自拥有不同文件。要求 Worker 在自己终端输出改动、测试命令、退出码和未验证项，随后结束回合。执行任务无需调用编排工具。
 
 ## 等待与收取结果

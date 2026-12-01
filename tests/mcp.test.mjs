@@ -23,7 +23,8 @@ function terminal(address, space, role, state = "idle", cmd = "codex") {
     labels["herdr.worker_role"] = role;
     labels["herdr.worker_tier"] = role === "review" ? "review" : "default";
   }
-  return { address, state: "live", labels, foreground: { argv: [cmd] }, status: { state }, turn: 3 };
+  return { address, state: "live", labels, foreground: { argv: [cmd] }, status: { state }, turn: 3,
+    argv: [cmd, "-s", role === "write" ? "workspace-write" : "read-only"] };
 }
 
 function fixture(t) {
@@ -70,16 +71,27 @@ function waitResult(id) {
 
 switch (command) {
   case "get":
+    if (address === "t-new" && process.env.HC_GET_ERROR && fs.existsSync(process.env.HC_GET_ERROR)) {
+      console.error("temporary lookup failure");
+      process.exit(2);
+    }
     if (!db[address]) missing();
     emit(db[address]);
     break;
-  case "ls":
-    emit({ terminals: Object.values(db).map(({ address, state, status, turn }) => ({
+  case "ls": {
+    const listed = Object.values(db).filter(({ address }) => !(process.env.HC_LAG_LIST && address === "t-new"));
+    emit({ terminals: listed.map(({ address, state, status, turn }) => ({
       address, state, status: status.state, turn,
     })) });
     break;
+  }
   case "run": {
     if (!args.includes("--json")) process.exit(42);
+    if (process.env.HC_FAIL_ONCE && fs.existsSync(process.env.HC_FAIL_ONCE)) {
+      fs.unlinkSync(process.env.HC_FAIL_ONCE);
+      console.error("simulated launch failure");
+      process.exit(27);
+    }
     const split = args.indexOf("--");
     const labels = Object.fromEntries(args.slice(0, split).flatMap((value, i) => {
       if (value !== "--label") return [];
@@ -111,7 +123,7 @@ switch (command) {
     break;
   case "read":
     if (!db[address]) missing();
-    emit({ text: "Worker result\n第二行", complete: true, how: "history" });
+    emit({ text: db[address].output ?? "Worker result\n第二行", complete: true, how: "history" });
     break;
   case "send": {
     const [target, text] = args.slice(args.indexOf("--") + 1);
@@ -183,7 +195,7 @@ switch (command) {
   const log = () => existsSync(trace)
     ? readFileSync(trace, "utf8").trim().split("\n").filter(Boolean).map((line) => JSON.parse(line))
     : [];
-  return { server, home, work, log, command };
+  return { server, home, work, log, command, database };
 }
 
 function value(result) {
@@ -196,6 +208,19 @@ function assertToolError(result, pattern) {
   assert.equal(result.isError, true);
   assert.equal(result.content[0].type, "text");
   assert.match(result.content[0].text, pattern);
+}
+
+function editWorkers(f, change) {
+  const db = JSON.parse(readFileSync(f.database, "utf8"));
+  change(db);
+  writeFileSync(f.database, JSON.stringify(db));
+}
+
+function projectRoster(dir, change) {
+  const team = JSON.parse(readFileSync(join(repo, "team.json"), "utf8"));
+  change(team);
+  mkdirSync(join(dir, ".herdr"), { recursive: true });
+  writeFileSync(join(dir, ".herdr", "team.json"), JSON.stringify(team));
 }
 
 test("MCP stdio handles fragmented and batched lines, initialization, tools, and RPC errors", { timeout: 10_000 }, async (t) => {
@@ -228,6 +253,7 @@ test("MCP stdio handles fragmented and batched lines, initialization, tools, and
 
 test("MCP launches a bound Worker and waits, reads, sends, and interrupts within its Space", { timeout: 12_000 }, async (t) => {
   const f = fixture(t);
+  projectRoster(f.work, (team) => { team.maxWorkers = 5; });
   const server = f.server();
   const context = value(await server.call("herdr_get_lead_context"));
   assert.deepEqual(context, { lead_terminal: "t-lead", space_id: "sp1", tab_id: "tab1", target_dir: f.work });
@@ -311,11 +337,15 @@ test("MCP worker listing includes user-configured tiers with no running terminal
   }));
   const server = f.server();
   const listed = value(await server.call("herdr_list_workers", { tier: "local" }));
-  assert.deepEqual(listed, {
+  const { team, ...catalog } = listed;
+  assert.deepEqual(catalog, {
     defaultTier: "local", defaultPlacement: "tab",
     tiers: { local: { role: "write", cmd: "hc", model: null, effort: null, installed: true, when: "Local work" } },
     workers: [],
   });
+  assert.equal(team.source, "bundled");
+  assert.equal(team.liveWorkers, 4);
+  assert.equal(team.remainingSlots, 0);
 });
 
 test("MCP child waits filter foreign results and keep responding on stdio during a wait", { timeout: 10_000 }, async (t) => {
@@ -385,4 +415,222 @@ test("--allow-non-lead exposes the seven tools while retaining the Space checks"
   assert.equal(value(await server.call("herdr_get_lead_context")).space_id, "sp1");
   assertToolError(await server.call("herdr_read_worker", { terminal: "t-foreign" }), /outside the expected Space/);
   assert.ok(f.log().every(([command]) => command === "get"));
+});
+
+test("MCP reports Space-wide capacity, filters duties and sends fallback work without relabeling", async (t) => {
+  const f = fixture(t);
+  editWorkers(f, (db) => {
+    db["t-done"].labels["herdr.worker_duty"] = "pm";
+    db["t-done"].labels["herdr.worker_role"] = "review";
+    db["t-done"].labels["herdr.worker_tier"] = "review";
+    db["t-review"].labels["herdr.worker_duty"] = "reviewer";
+    db["t-review"].cwd = f.work;
+    db["t-done"].cwd = f.work;
+    db["t-review"].labels["herdr.worker_cli"] = "codex";
+    db["t-review"].output = "Review ready.\n  └ Tip: Press ⌃t to open the full transcript.";
+  });
+  const server = f.server();
+  const listed = value(await server.call("herdr_list_workers", { duty: "pm" }));
+  assert.deepEqual(listed.workers.map((w) => w.address), ["t-done"]);
+  assert.equal(listed.team.liveWorkers, 4);
+  assert.equal(listed.team.remainingSlots, 0);
+  assert.equal(listed.team.duties.pm.liveWorkers, 1);
+  assert.equal(listed.team.duties.pm.idleWorkers, 1);
+  assert.deepEqual(listed.team.duties.pm.fallbackCandidates.map((w) => w.address), ["t-review"]);
+  const refused = await server.call("herdr_spawn_worker", { duty: "pm" });
+  assertToolError(refused, /maxWorkers 4\/4.*pm slots 1\/1.*Reuse: t-done.*Fallback: t-review/);
+  const tierOnly = await server.call("herdr_spawn_worker", { tier: "review" });
+  assertToolError(tierOnly, /maxWorkers 4\/4.*Reuse: t-done \(pm\), t-review \(reviewer\)/);
+  assert.equal(f.log().some(([cmd]) => cmd === "run"), false);
+  assert.equal(value(await server.call("herdr_read_worker", { terminal: "t-review" })).collapsed, true);
+  assert.equal(Object.hasOwn(value(await server.call("herdr_read_worker", { terminal: "t-done" })), "collapsed"), false);
+  assert.equal(value(await server.call("herdr_send_worker", { terminal: "t-review", task: "只读需求拆解" })).started, true);
+  const after = JSON.parse(readFileSync(f.database, "utf8"));
+  assert.equal(after["t-review"].labels["herdr.worker_duty"], "reviewer");
+});
+
+test("MCP honors the closest cwd roster and enforces a full duty even when the Space has seats", async (t) => {
+  const f = fixture(t);
+  const nested = join(f.work, "module");
+  projectRoster(nested, (team) => {
+    team.maxWorkers = 8;
+    team.duties.coder.slots = 1;
+    team.duties.coder.fallback = ["reviewer", "pm"];
+  });
+  editWorkers(f, (db) => {
+    db["t-blocked"].labels["herdr.worker_duty"] = "coder";
+    db["t-blocked"].cwd = nested;
+    db["t-review"].labels["herdr.worker_duty"] = "reviewer";
+    db["t-review"].cwd = nested;
+  });
+  const server = f.server();
+  const listed = value(await server.call("herdr_list_workers", { cwd: nested }));
+  assert.equal(listed.team.teamRoot, nested);
+  assert.equal(listed.team.remainingSlots, 4);
+  const refused = await server.call("herdr_spawn_worker", { duty: "coder", cwd: nested, place: "peek" });
+  assertToolError(refused, /coder slots 1\/1.*Wait for an idle Worker/);
+  assert.doesNotMatch(refused.content[0].text, /t-review/);
+  assert.equal(f.log().some(([cmd]) => cmd === "run"), false);
+});
+
+test("MCP releases a failed launch and serializes concurrent requests for the final seat", async (t) => {
+  const f = fixture(t);
+  projectRoster(f.work, (team) => { team.maxWorkers = 5; });
+  const marker = join(f.home, "fail-once");
+  writeFileSync(marker, "");
+  const server = f.server({ HC_FAIL_ONCE: marker, HC_LAG_LIST: "1" });
+  const params = { name: "herdr_spawn_worker", arguments: { duty: "pm", place: "peek" } };
+  assertToolError(await server.call(params.name, params.arguments), /simulated launch failure/);
+  const ids = [server.send("tools/call", params), server.send("tools/call", params)];
+  const replies = [await server.read(), await server.read()];
+  assert.deepEqual(replies.map((r) => r.id).sort(), ids.sort());
+  const results = replies.map((reply) => reply.result);
+  assert.equal(results.filter((r) => r.isError).length, 1);
+  assertToolError(results.find((r) => r.isError), /maxWorkers 5\/5/);
+  const launched = value(results.find((r) => !r.isError));
+  assert.equal(launched.duty, "pm");
+  assert.equal(launched.tier, "review");
+  assert.equal(launched.team_id, launched.labels["herdr.team_id"]);
+  assert.equal(f.log().filter(([cmd]) => cmd === "run").length, 2);
+});
+
+test("sequential MCP launches retain the last seat until get confirms finish or disappearance", async (t) => {
+  const f = fixture(t);
+  projectRoster(f.work, (team) => { team.maxWorkers = 1; });
+  editWorkers(f, (db) => {
+    for (const row of Object.values(db)) if (row.labels["herdr.worker_tier"]) row.state = "finished";
+  });
+  const lookupError = join(f.home, "lookup-error");
+  const server = f.server({ HC_LAG_LIST: "1", HC_GET_ERROR: lookupError });
+  const start = () => server.call("herdr_spawn_worker", { duty: "coder", place: "peek" });
+  assert.equal(value(await start()).address, "t-new");
+  writeFileSync(lookupError, "");
+  assertToolError(await start(), /temporary lookup failure/);
+  rmSync(lookupError);
+  assertToolError(await start(), /maxWorkers 1\/1/);
+  assert.equal(f.log().filter(([cmd]) => cmd === "run").length, 1);
+  const listed = value(await server.call("herdr_list_workers"));
+  assert.equal(listed.team.liveWorkers, 1);
+  assert.deepEqual(listed.workers.map((w) => w.address), ["t-new"]);
+  editWorkers(f, (db) => { db["t-new"].state = "finished"; });
+  assert.equal(value(await start()).address, "t-new");
+  editWorkers(f, (db) => { delete db["t-new"]; });
+  assert.equal(value(await start()).address, "t-new");
+  assert.equal(f.log().filter(([cmd]) => cmd === "run").length, 3);
+});
+
+test("MCP duty quota excludes other teams and reuse suggestions respect the requested sibling cwd", async (t) => {
+  const f = fixture(t);
+  const a = join(f.work, "a");
+  const b = join(f.work, "b");
+  mkdirSync(a);
+  mkdirSync(b);
+  projectRoster(f.work, (team) => { team.maxWorkers = 5; team.duties.coder.slots = 1; });
+  const server = f.server();
+  editWorkers(f, (db) => {
+    db["t-write"].cwd = a;
+    Object.assign(db["t-write"].labels, { "herdr.worker_duty": "coder", "herdr.team_id": "other-team" });
+  });
+  const start = (cwd) => server.call("herdr_spawn_worker", { duty: "coder", cwd, place: "peek" });
+  const created = value(await start(b));
+  const listed = value(await server.call("herdr_list_workers", { cwd: a })).team;
+  assert.equal(listed.teamId, created.team_id);
+  assert.equal(listed.liveWorkers, 5);
+  assert.equal(listed.duties.coder.liveWorkers, 1);
+  assert.deepEqual(listed.duties.coder.idleCandidates, []);
+  const unavailable = await start(a);
+  assertToolError(unavailable, /maxWorkers 5\/5.*coder slots 1\/1.*Wait for an idle Worker/);
+  const matching = await start(b);
+  assertToolError(matching, /Reuse: t-new \(coder\)/);
+  assert.doesNotMatch(matching.content[0].text, /t-write/);
+});
+
+test("collapsed metadata requires a Codex identity and a complete TUI tip line", async (t) => {
+  const f = fixture(t);
+  const tip = "  └ Tip: Press ⌃t to open the full transcript.";
+  editWorkers(f, (db) => {
+    db["t-write"].labels["herdr.worker_cli"] = "claude";
+    db["t-write"].output = tip;
+    db["t-review"].labels["herdr.worker_cli"] = "codex";
+    db["t-review"].output = "Quoted example: " + tip + "\nPress ⌃t to open the full transcript.";
+    db["t-done"].status.app = "codex";
+    db["t-done"].output = "Result\n" + tip + "\n";
+  });
+  const server = f.server();
+  for (const terminal of ["t-write", "t-review"]) {
+    assert.equal(Object.hasOwn(value(await server.call("herdr_read_worker", { terminal })), "collapsed"), false);
+  }
+  assert.equal(value(await server.call("herdr_read_worker", { terminal: "t-done" })).collapsed, true);
+});
+
+test("write dispatch checks legacy argv instead of trusting an old write role label", async (t) => {
+  const f = fixture(t);
+  editWorkers(f, (db) => {
+    for (const address of ["t-write", "t-done"]) {
+      db[address].cwd = f.work;
+      db[address].labels["herdr.worker_duty"] = "coder";
+    }
+    db["t-write"].argv = ["codex", "--sandbox=read-only"];
+    delete db["t-done"].argv;
+    db["t-done"].foreground.argv = ["codex", "-s", "workspace-write"];
+    db["t-blocked"].cwd = f.work;
+    db["t-blocked"].status.state = "idle";
+    db["t-blocked"].labels["herdr.worker_duty"] = "coder";
+    db["t-blocked"].labels["herdr.worker_can_write"] = "false";
+  });
+  const server = f.server();
+  const listed = value(await server.call("herdr_list_workers")).team;
+  assert.equal(listed.duties.coder.liveWorkers, 3);
+  assert.deepEqual(listed.duties.coder.idleCandidates, []);
+  for (const address of ["t-write", "t-done", "t-blocked"]) {
+    const send = await server.call("herdr_send_worker", { terminal: address, task: "Edit", require_write: true });
+    assertToolError(send, /verify write access/);
+  }
+  assert.equal(f.log().some(([cmd]) => cmd === "send"), false);
+});
+
+test("Codex config overrides preserve the configured role and dispatch only with effective write access", async (t) => {
+  const f = fixture(t);
+  const dir = join(f.home, ".config", "herdr-lead");
+  mkdirSync(dir, { recursive: true });
+  const localArgs = ["-s", "danger-full-access", "-c", "mcp_servers.node_repl.enabled=false",
+    "-c", "plugins.unified-computer-use@openai-bundled.enabled=false"];
+  const server = f.server();
+  for (const [tier, args, capability] of [
+    ["fast", localArgs, "true"], ["default", localArgs, "true"], ["deep", localArgs, "true"],
+    ["fast", ["-c", "sandbox_mode=read-only"], "false"], ["default", ["-s", "read-only"], "false"],
+    ["deep", ["-p", "custom"], "unknown"],
+  ]) {
+    editWorkers(f, (db) => {
+      for (const row of Object.values(db)) if (row.labels["herdr.worker_tier"]) row.state = "finished";
+    });
+    writeFileSync(join(dir, "workers.json"), JSON.stringify({ tiers: { [tier]: { args } } }));
+    const started = value(await server.call("herdr_spawn_worker", { duty: "coder", tier, place: "peek" }));
+    assert.equal(started.role, "write");
+    assert.equal(started.labels["herdr.worker_role"], "write");
+    assert.equal(started.labels["herdr.worker_can_write"], capability);
+    const { team } = value(await server.call("herdr_list_workers"));
+    assert.deepEqual(team.duties.coder.idleCandidates.map((c) => c.address), capability === "true" ? [started.address] : []);
+    const sent = await server.call("herdr_send_worker", { terminal: started.address, task: "Edit", require_write: true });
+    if (capability === "true") assert.equal(value(sent).started, true);
+    else assertToolError(sent, /write access/);
+  }
+});
+
+test("an unlisted Worker moving to another Space releases its reservation after a single lookup", async (t) => {
+  const f = fixture(t);
+  projectRoster(f.work, (team) => { team.maxWorkers = 5; });
+  const marker = join(f.home, "lookup-error");
+  const server = f.server({ HC_LAG_LIST: "1", HC_GET_ERROR: marker });
+  const start = () => server.call("herdr_spawn_worker", { duty: "coder", place: "peek" });
+  const { address } = value(await start());
+  editWorkers(f, (db) => { db[address].labels["herdr.space"] = "sp2"; });
+  const lookups = () => f.log().filter(([cmd, target]) => cmd === "get" && target === address).length;
+  const before = lookups();
+  assert.equal(value(await server.call("herdr_list_workers")).team.remainingSlots, 1);
+  assert.equal(lookups(), before + 1);
+  writeFileSync(marker, "");
+  assert.equal(value(await server.call("herdr_list_workers")).team.remainingSlots, 1);
+  assert.equal(value(await start()).duty, "coder");
+  assert.equal(lookups(), before + 1);
 });

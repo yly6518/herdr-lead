@@ -97,7 +97,8 @@ Worker 在终端完成本轮总结即可结束回合。编码总结列改动、�
 | `herdr-lead install [--agents a,b] [--all] [--no-agy-global-mcp] [--force] [--dry-run]` | 安装工作区、启动入口并注册 Desktop 菜单。用 `--agents agy,codex` 指定子集，或用 `--all` 选择全部配置。加 `--force` 前先预览覆盖范围。 |
 | `herdr-lead <agent-key> [--target <dir>] [--dry-run] [-- <extra-args...>]` | 从当前或指定项目启动 Lead，`--` 后的参数传给该 CLI。 |
 | `herdr-lead workers [--json]` | 查看 Worker 档位与配置；`--json` 供脚本读取。 |
-| `herdr-lead spawn [--tier <tier>] [--model <m>] [--effort <e>] [--place <place>] [--cwd <dir>] [--space <id>] [--tab <id>] [--task <text>] [--dry-run] [-- <extra-args...>]` | 在目标项目启动 Worker。默认档为 `default`，默认位置为 `pane`，另支持 `tab`、`peek`。省略 `--task` 可启动待机 Worker。 |
+| `herdr-lead team [init] [--cwd <dir>] [--force] [--json]` | 查看生效编制，或在指定目录初始化项目模板。 |
+| `herdr-lead spawn [--duty <name>] [--tier <tier>] [--model <m>] [--effort <e>] [--place <place>] [--cwd <dir>] [--space <id>] [--tab <id>] [--task <text>] [--dry-run] [-- <extra-args...>]` | 在目标项目启动 Worker。默认档为 `default`，默认位置为 `pane`，另支持 `tab`、`peek`。省略 `--task` 可启动待机 Worker。 |
 | `herdr-lead rebalance [--lead <id>] [--space <id>] [--tab <id>] [--json]` | 手动将当前 Tab 的窗格重排为平衡网格。 |
 | `herdr-lead wait` | 等待 Worker 状态变化或用户新消息；收到事件后读取对应轮次。 |
 | `herdr-lead read` | 读取指定 Worker 的终端输出。 |
@@ -139,7 +140,7 @@ agy 的部分模型 ID 已包含思考力度后缀，例如这里的 `-xhigh`。
 
 Codex 写入角色自动注入 `--no-daemon -s workspace-write -a never`，在工作区沙箱内编辑、运行测试。审查角色注入 `--no-daemon -s read-only -a never`，由沙箱阻止对仓库的写入。两者都关闭运行时提权弹窗，超出沙箱的操作会失败，错误经 Lead 收取。只读审查可用 `git diff --no-ext-diff` 和 `git --no-optional-locks status` 查看差异与未跟踪文件。
 
-Lead 优先复用当前 Space、目标项目或 worktree 中角色及配置匹配的空闲 Worker，否则新建。用户可指定模型或档位。启动时清除四个 Lead 专用环境变量，模型覆盖不会把只读角色改成写入角色。
+Lead 优先复用当前 Space、目标项目或 worktree 中角色及配置匹配的空闲 Worker，有可用席位时按需新建。用户可指定模型或档位。启动时清除四个 Lead 专用环境变量，模型覆盖不会把只读角色改成写入角色。
 
 要长期调整常规开发的用量，在 `workers.json` 的 `default` 条目把 `model` 改为 `gpt-6.2-astra`、`effort` 改为 `medium`，保留其他字段。要换 CLI，也在相应档位选择 CLI 与它支持的模型，例如 Claude Code 配 `claude-opus-5-5` 或 `claude-sonnet-5-5`，Antigravity 选 `agy`。角色模式由适配器注入，附加参数应与所选角色一致。模型可用性以本机 CLI 和账号为准。
 
@@ -158,6 +159,16 @@ herdr-lead spawn --tier default --model gpt-6.2-astra --effort medium --task '�
 - Antigravity（`agy`）和 Claude Code 可加入 `["--dangerously-skip-permissions"]` 跳过工具权限审批。文件系统沙箱由各 CLI 的沙箱设置控制。
 
 建议 `review` 档保留只读设置。Codex 的全权限参数会解除文件系统沙箱限制。
+
+### 项目团队编制
+
+在项目根目录运行 `herdr-lead team init` 生成 `.herdr/team.json`，用 `herdr-lead team --json` 查看来源、岗位和配额。已有文件需显式传 `--force` 才会覆盖。可选的 `.herdr/team.md` 用于记录协作约定，也可用 `guide` 指向项目内的说明文件。若只在本机使用，可在仓库的 `.git/info/exclude` 加入 `/.herdr/team.json` 和 `/.herdr/team.md`。
+
+内置编制是 2 个 `coder`、1 个 `pm` 和 1 个 `reviewer`。四席按需启动，另有一个 Lead 窗口。项目可设 `slots`、`maxWorkers`、`when`、`fallback`，并用 `tier`、`allowedTiers` 引用本机档位。CLI、模型、沙箱与审批参数由本机 `workers.json` 管理。缺少项目编制时使用内置模板，配置损坏或含未知字段时会报错。
+
+例如 `herdr-lead spawn --duty coder --tier deep --dry-run` 可预览开发岗。省略岗位时，唯一匹配的档位自动归岗，共用的 `review` 档只计入总额。Space 总席位涵盖其他团队和旧窗口，各岗位的席位仅统计本团队成员。
+
+满员时优先复用同岗，再按 `fallback` 顺序派单顶班。候选窗必须位于本次任务的工作目录。写任务还要求启动参数能确认写权限，即使配置了 `write` 档位，只读或无法判定的权限覆写也会排除该窗口。默认 `pm` 与 `reviewer` 可互代，独立审查须避开原写入窗。
 
 ## CLI 适配分级
 
