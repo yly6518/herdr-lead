@@ -8,6 +8,7 @@ import { fileURLToPath } from "node:url";
 import { expandHome, interpolate, loadAgentsConfig } from "../src/config.mjs";
 import {
   buildModelEffortArgs, buildWorkerRoleArgs, launchLead, resolveHerdrLeadBin, resolveLaunchSpec,
+  workerSubagentLockout, workerWriteCapability,
 } from "../src/launcher.mjs";
 
 const repoRoot = fileURLToPath(new URL("../", import.meta.url));
@@ -489,6 +490,66 @@ test("agy and Claude Workers recognize permission flags after other options", ()
   ]) {
     assert.deepEqual(buildWorkerRoleArgs(cli, { role: "review", args: [...args] }), args, `${cli} ${args.join(" ")}`);
   }
+});
+
+test("only a single list of Claude delegation tools is neutral for write access", () => {
+  assert.equal(workerWriteCapability("claude", ["--permission-mode=acceptEdits", "--disable-slash-commands"]), "true");
+  assert.equal(workerWriteCapability("claude", ["--permission-mode=acceptEdits", "--disable-slash-commands=false"]), "unknown");
+  for (const flag of ["--disallowedTools", "--disallowed-tools"]) {
+    const args = ["--permission-mode=acceptEdits", "--disable-slash-commands"];
+    assert.equal(workerWriteCapability("claude", [...args, flag, "Agent,Workflow"]), "true");
+    assert.equal(workerWriteCapability("claude", [...args, flag + "= Agent, Task ,Workflow ", "--", "Write"]), "true");
+    assert.equal(workerWriteCapability("claude", ["--permission-mode=plan", flag, "Task"]), "false");
+    for (const values of [[], [""], ["Agent,"], ["Agent,,Workflow"], ["Agent,Edit"], ["Write"], ["Bash"],
+      ["Agent Workflow"], ["Agent", "Workflow"], ["Agent,Workflow", "Write"]]) {
+      assert.equal(workerWriteCapability("claude", [...args, flag, ...values]), "unknown", JSON.stringify(values));
+    }
+  }
+});
+
+test("Codex feature assignments preserve sandbox evidence while unverified overrides stay unknown", () => {
+  const flags = ["-c", "features.multi_agent=false", "-c", "features.multi_agent_v2=false"];
+  assert.equal(workerWriteCapability("codex", ["-s", "workspace-write", ...flags]), "true");
+  assert.equal(workerWriteCapability("codex", ["-s", "read-only", ...flags]), "false");
+  assert.equal(workerWriteCapability("codex", ["-s", "workspace-write", "--disable", "multi_agent"]), "unknown");
+  assert.equal(workerWriteCapability("agy", ["--mode", "accept-edits", "--settings", "{}"]), "unknown");
+});
+
+test("Codex lockout requires both exact feature assignments without ambiguous overrides", () => {
+  const codex = ["-c", "features.multi_agent=false", "-c", "features.multi_agent_v2=false"];
+  assert.equal(workerSubagentLockout("/tool/bin/CODEX.EXE", codex), "disabled");
+  assert.equal(workerSubagentLockout("codex", ["-c", "features.multi_agent=true", ...codex]), "disabled");
+  assert.equal(workerSubagentLockout("codex", [
+    "-c", " features.multi_agent = false ", "--config=features.multi_agent_v2=false",
+    "-c", "plugins.sample.enabled=false", "--", "--enable", "multi_agent",
+  ]), "disabled");
+  for (const args of [[], codex.slice(0, 2), ["--", ...codex], ["-m", ...codex],
+    ["-c", '"features"."multi_agent"=false', ...codex.slice(2)],
+    ["-c", "features.multi_agent_v2.enabled=true", ...codex],
+    ["-c", "features={multi_agent=true}", ...codex],
+    [...codex, "-c", '"features"."multi_agent"=false'], [...codex, "-c", '"features.multi_agent"=false'],
+    [...codex, "-c", "features .multi_agent=false"], [...codex, "-c", "features.some_other_flag=false"],
+    [...codex, "-c", "features.multi_agent=true"], [...codex, "-c", 'features.multi_agent="false"'],
+    [...codex, "-c", "features.multi_agent_v2"], [...codex, "--config"],
+    [...codex, "--enable", "multi_agent_v2"], ["--enable=some_other_flag", ...codex],
+    [...codex, "-p", "named"], ["--profile=named", ...codex],
+    ["--disable", "multi_agent", "--disable", "multi_agent_v2"],
+  ]) {
+    assert.equal(workerSubagentLockout("codex", args), "unverified", JSON.stringify(args));
+  }
+});
+
+test("Claude lockout requires both slash command and delegation tool restrictions", () => {
+  const slash = "--disable-slash-commands";
+  const tools = ["--disallowedTools", "Agent, Task, Workflow"];
+  assert.equal(workerSubagentLockout("claude", [slash, ...tools, "--", "Review"]), "disabled");
+  assert.equal(workerSubagentLockout("claude", [slash, "--disallowed-tools=Agent,Workflow"]), "disabled");
+  for (const args of [[], tools, [slash], [slash, "--disallowedTools", "Agent,Task"], ["--", slash, ...tools],
+    [slash + "=false", ...tools], ["--append-system-prompt", slash, ...tools],
+    [slash, ...tools, "--disallowed-tools=Task"]]) {
+    assert.equal(workerSubagentLockout("claude", args), "unverified", JSON.stringify(args));
+  }
+  assert.equal(workerSubagentLockout("agy", [slash, ...tools]), "unverified");
 });
 
 test("herdr-lead binary resolution prefers explicit, PATH, local bin, then the bare command", (t) => {

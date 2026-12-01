@@ -1,13 +1,14 @@
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import { once } from "node:events";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { delimiter, dirname, join } from "node:path";
 import { createInterface } from "node:readline";
 import { test } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
+import { sendToWorker } from "../src/worker.mjs";
 
 const repo = fileURLToPath(new URL("../", import.meta.url));
 const cli = join(repo, "bin", "herdr-lead.mjs");
@@ -195,7 +196,7 @@ switch (command) {
   const log = () => existsSync(trace)
     ? readFileSync(trace, "utf8").trim().split("\n").filter(Boolean).map((line) => JSON.parse(line))
     : [];
-  return { server, home, work, log, command, database };
+  return { server, home, work, log, command, database, env };
 }
 
 function value(result) {
@@ -223,6 +224,18 @@ function projectRoster(dir, change) {
   writeFileSync(join(dir, ".herdr", "team.json"), JSON.stringify(team));
 }
 
+function registerSkills(f, skills) {
+  const configDir = join(f.home, ".config", "herdr-lead");
+  const metadata = Object.fromEntries(Object.entries(skills).map(([id, { content, ...entry }]) => {
+    const dir = join(configDir, "skills", id);
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, "SKILL.md"), content);
+    return [id, entry];
+  }));
+  writeFileSync(join(configDir, "skills.json"), JSON.stringify({ version: 1, skills: metadata }));
+  return metadata;
+}
+
 test("MCP stdio handles fragmented and batched lines, initialization, tools, and RPC errors", { timeout: 10_000 }, async (t) => {
   const f = fixture(t);
   const server = f.server();
@@ -238,7 +251,14 @@ test("MCP stdio handles fragmented and batched lines, initialization, tools, and
   assert.deepEqual(await server.read(), { jsonrpc: "2.0", id: "ping", result: {} });
   const tools = (await server.request("tools/list")).result.tools;
   assert.deepEqual(tools.map(({ name }) => name), toolNames);
-  assert.deepEqual(tools.find(({ name }) => name === "herdr_send_worker").inputSchema.required, ["terminal", "task"]);
+  const sendSchema = tools.find(({ name }) => name === "herdr_send_worker").inputSchema;
+  assert.deepEqual(sendSchema.required, ["terminal", "task"]);
+  assert.deepEqual(sendSchema.properties.cwd, { type: "string", minLength: 1 });
+  for (const name of ["herdr_spawn_worker", "herdr_send_worker"]) {
+    const { inputSchema } = tools.find((tool) => tool.name === name);
+    assert.deepEqual(inputSchema.properties.skill, { type: "string", minLength: 1 });
+    assert.equal(inputSchema.required.includes("skill"), false);
+  }
   assert.equal((await server.request("initialize")).result.protocolVersion, "2024-11-05");
   server.raw("not valid JSON\n");
   assert.equal((await server.read()).error.code, -32700);
@@ -246,9 +266,208 @@ test("MCP stdio handles fragmented and batched lines, initialization, tools, and
   assertToolError(await server.call("not_a_tool"), /Unknown tool/);
   assertToolError(await server.call("herdr_read_worker"), /Missing tool argument terminal/);
   assertToolError(await server.call("herdr_spawn_worker", null), /Tool arguments must be an object/);
+  assertToolError(await server.call("herdr_spawn_worker", { task: "a task", skill: " " }), /skill must be a valid string/);
+  assertToolError(await server.call("herdr_send_worker", { terminal: "t-write", task: "a task", skill: "" }), /skill must be a valid string/);
   assertToolError(await server.call("herdr_wait_workers", { timeout: 0.5 }), /nonnegative integer/);
   assert.deepEqual((await server.request("ping")).result, {});
   assert.deepEqual(f.log(), []);
+});
+
+test("MCP advertises skill metadata and dispatches a write skill through MCP and CLI", async (t) => {
+  const f = fixture(t);
+  projectRoster(f.work, (team) => { team.maxWorkers = 5; });
+  const metadata = registerSkills(f, {
+    edit: { requiresWrite: true, audience: "worker", clis: ["codex"], when: "Fix issues", content: "  Edit instructions  \n" },
+    lead: { requiresWrite: false, audience: "lead", clis: ["codex"], content: "Lead instructions" },
+    other: { requiresWrite: false, audience: "both", clis: ["claude"], content: "Claude instructions" },
+  });
+  const args = ["-c", "features.multi_agent=false", "-c", "features.multi_agent_v2=false"];
+  writeFileSync(join(f.home, ".config", "herdr-lead", "workers.json"), JSON.stringify({ tiers: { default: { args } } }));
+  editWorkers(f, (db) => {
+    for (const address of ["t-done", "t-review", "t-write"]) db[address].cwd = f.work;
+    db["t-done"].argv = ["codex", "-s", "read-only"];
+    db["t-done"].labels["herdr.worker_can_write"] = "true";
+  });
+  const server = f.server();
+  const listed = value(await server.call("herdr_list_workers"));
+  assert.deepEqual(listed.skills, metadata);
+  assert.doesNotMatch(JSON.stringify(listed.skills), /instructions/);
+  const spawn = (args) => server.call("herdr_spawn_worker", { place: "peek", ...args });
+  assertToolError(await spawn({ skill: "edit" }), /requires task text/);
+  assertToolError(await spawn({ skill: "edit", task: " \t\n " }), /requires task text/);
+  assertToolError(await spawn({ skill: "edit", task: "Fix", tier: "review" }), /verified write access/);
+  const send = (terminal, skill, task = "Fix") => server.call("herdr_send_worker", {
+    terminal, skill, task, require_write: false,
+  });
+  assertToolError(await send("t-write", "edit", " \t\n "), /requires task text/);
+  assertToolError(await send("t-review", "edit"), /review role/);
+  assertToolError(await send("t-done", "edit"), /verify write access/);
+  assertToolError(await send("t-write", "lead"), /audience lead/);
+  assertToolError(await send("t-write", "other"), /does not support Worker CLI codex/);
+  assert.ok(f.log().every(([cmd]) => cmd !== "send" && cmd !== "run"));
+
+  const preview = f.command("spawn", "--place", "peek", "--space", "sp1", "--task", "Preview", "--skill", "edit", "--dry-run");
+  assert.equal(preview.status, 0, preview.stderr);
+  const plan = JSON.parse(preview.stdout);
+  assert.match(plan.workerArgs.at(-1), /Edit instructions\n\n## Task\nPreview$/);
+  assert.equal(plan.subagent_lockout, "disabled");
+  const { address, labels, subagent_lockout: lockout } = value(await spawn({ skill: "edit", task: "Fix the issue" }));
+  assert.equal(lockout, "disabled");
+  assert.equal(labels["herdr.worker_can_write"], "true");
+  assert.ok(Object.keys(labels).every((label) => !label.includes("skill")));
+  const started = f.log().find(([cmd]) => cmd === "run");
+  assert.match(started.at(-1), /Edit instructions\n\n## Task\nFix the issue$/);
+
+  const task = "  --literal follow-up\n";
+  const sent = f.command("send", address, task, "--skill", "edit", "--json");
+  assert.equal(sent.status, 0, sent.stderr);
+  const followUp = JSON.parse(sent.stdout);
+  assert.ok(followUp.task.endsWith("Edit instructions\n\n## Task\n" + task));
+  assert.equal(followUp.subagent_lockout, "disabled");
+});
+
+test("skill sends reject conflicting CLI evidence and use matching Claude launch metadata", async (t) => {
+  const f = fixture(t);
+  const entry = (cli) => ({ requiresWrite: false, audience: "worker", clis: [cli], content: "Instructions for " + cli });
+  registerSkills(f, { claude: entry("claude"), codex: entry("codex"), agy: entry("agy") });
+  editWorkers(f, (db) => {
+    db["t-write"].labels["herdr.worker_cli"] = "CLAUDE.EXE";
+    db["t-write"].foreground.argv = ["claude"];
+    db["t-done"].status.app = "claude-code";
+    db["t-blocked"].status = { state: "idle", app: "antigravity" };
+    db["t-blocked"].argv = ["/bin/zsh", "-l"];
+    db["t-review"].argv = ["/tool/bin/claude", "--permission-mode", "plan",
+      "--disable-slash-commands", "--disallowedTools", "Agent,Workflow"];
+    db["t-review"].labels["herdr.worker_cli"] = "CLAUDE.EXE";
+    db["t-review"].status.app = "claude-code";
+    db["t-foreground"] = terminal("t-foreground", "sp1", "review", "idle", "/tool/bin/claude");
+    delete db["t-foreground"].argv;
+    for (const address of ["t-write", "t-done", "t-blocked", "t-review", "t-foreground"]) db[address].cwd = f.work;
+  });
+  const server = f.server();
+  const send = (terminal, skill) => server.call("herdr_send_worker", { terminal, skill, task: "Review" });
+  assertToolError(await send("t-write", "claude"), /Conflicting CLI sources/);
+  assertToolError(await send("t-done", "codex"), /Conflicting CLI sources/);
+  editWorkers(f, (db) => {
+    delete db["t-write"].argv;
+    db["t-write"].status.app = "codex";
+  });
+  assertToolError(await send("t-write", "claude"), /Conflicting CLI sources/);
+  assertToolError(await send("t-foreground", "claude"), /does not support Worker CLI unknown/);
+  assert.ok(f.log().every(([command]) => command !== "send"));
+  for (const [address, skill, lockout] of [["t-review", "claude", "disabled"], ["t-blocked", "agy", "unverified"]]) {
+    const result = value(await send(address, skill));
+    assert.ok(result.task.includes("Instructions for " + skill));
+    assert.equal(result.subagent_lockout, lockout);
+  }
+});
+
+test("MCP and CLI restrict skill sends to managed Workers in the selected project or worktree", async (t) => {
+  const f = fixture(t);
+  const otherProject = join(dirname(f.work), "other project");
+  const worktree = join(f.work, "worktrees", "feature");
+  mkdirSync(otherProject);
+  mkdirSync(worktree, { recursive: true });
+  symlinkSync(worktree, join(f.home, "linked-worktree"), "dir");
+  registerSkills(f, { audit: { requiresWrite: false, audience: "both", clis: ["codex"], content: "Audit instructions" } });
+  editWorkers(f, (db) => {
+    db["t-lead"].cwd = f.work;
+    db["t-write"].cwd = otherProject;
+    db["t-done"].cwd = worktree;
+    db["t-review"].cwd = f.work;
+  });
+
+  const server = f.server();
+  const send = (terminal, cwd) => server.call("herdr_send_worker", { terminal, cwd, task: "Review", skill: "audit" });
+  assertToolError(await send("t-lead"), /not a managed Worker.*herdr\.worker_tier/);
+  assertToolError(await send("t-write"), /does not match the expected cwd/);
+  assertToolError(await send("t-done"), /does not match the expected cwd/);
+  assertToolError(await send("t-blocked"), /does not match the expected cwd/);
+  const cliSend = (cwd) => f.command("send", "t-write", "Review", "--skill", "audit", "--cwd", cwd, "--json");
+  const denied = cliSend(f.work);
+  assert.equal(denied.status, 1);
+  assert.match(denied.stderr, /does not match the expected cwd/);
+  assert.equal(f.log().some(([command]) => command === "send"), false);
+
+  assert.match(value(await send("t-review")).task, /Audit instructions/);
+  assert.match(value(await send("t-done", "~/linked-worktree")).task, /Audit instructions/);
+  const allowed = cliSend(otherProject);
+  assert.equal(allowed.status, 0, allowed.stderr);
+  assert.match(JSON.parse(allowed.stdout).task, /Audit instructions/);
+});
+
+test("skill sends require an expected cwd and CLI defaults to the Lead target", async (t) => {
+  const f = fixture(t);
+  const skill = "audit";
+  const task = "Review";
+  registerSkills(f, { audit: { requiresWrite: false, audience: "worker", clis: ["codex"], content: "Audit instructions" } });
+  editWorkers(f, (db) => {
+    db["t-write"].cwd = f.work;
+    db["t-review"].cwd = f.work;
+    db["t-done"].cwd = f.home;
+  });
+
+  const missingCwd = /requires a nonempty Worker cwd path.*cwd.*HERDR_TARGET_DIR/;
+  const server = f.server({ HERDR_TARGET_DIR: undefined });
+  assertToolError(await server.call("herdr_send_worker", { terminal: "t-write", task, skill }), missingCwd);
+  await assert.rejects(sendToWorker("t-write", task, {
+    skill, homeDir: f.home, env: f.env, expectedSpaceId: "sp1", localOnly: true,
+  }), missingCwd);
+
+  const cliSend = (terminal) => f.command("send", terminal, task, "--skill", skill, "--json");
+  const mismatch = cliSend("t-done");
+  assert.equal(mismatch.status, 1);
+  assert.match(mismatch.stderr, /does not match the expected cwd/);
+  const accepted = cliSend("t-write");
+  assert.equal(accepted.status, 0, accepted.stderr);
+  assert.match(JSON.parse(accepted.stdout).task, /Audit instructions/);
+
+  delete f.env.HERDR_TARGET_DIR;
+  const missing = cliSend("t-review");
+  assert.equal(missing.status, 1);
+  assert.match(missing.stderr, missingCwd);
+  assert.deepEqual(f.log().filter(([command]) => command === "send").map((args) => args.at(-2)), ["t-write"]);
+});
+
+test("an invalid or unreadable skill manifest leaves MCP Worker inventory and ordinary dispatch available", async (t) => {
+  const f = fixture(t);
+  projectRoster(f.work, (team) => { team.maxWorkers = 5; });
+  const dir = join(f.home, ".config", "herdr-lead");
+  mkdirSync(dir, { recursive: true });
+  const path = join(dir, "skills.json");
+  writeFileSync(path, "{ invalid JSON");
+  editWorkers(f, (db) => { db["t-write"].cwd = f.work; });
+  const server = f.server();
+  const inventory = async (error) => {
+    const listed = value(await server.call("herdr_list_workers"));
+    assert.match(listed.skills_error, error);
+    assert.equal(Object.hasOwn(listed, "skills"), false);
+    assert.ok(listed.tiers.default);
+    assert.equal(listed.workers.length, 4);
+    assert.equal(listed.team.liveWorkers, 4);
+  };
+  await inventory(/Invalid JSON in .*skills\.json/);
+  const task = "Ordinary task";
+  const spawn = (skill) => server.call("herdr_spawn_worker", { task, skill, place: "peek" });
+  const send = (skill) => server.call("herdr_send_worker", { terminal: "t-write", task, skill });
+  assertToolError(await spawn("example"), /Invalid JSON in .*skills\.json/);
+  assertToolError(await send("example"), /Invalid JSON in .*skills\.json/);
+  assert.ok(f.log().every(([command]) => command !== "run" && command !== "send"));
+
+  if (process.geteuid?.() > 0) {
+    chmodSync(path, 0o000);
+    try {
+      await inventory(/EACCES|EPERM/);
+    } finally {
+      chmodSync(path, 0o600);
+    }
+  }
+  const sent = value(await send());
+  assert.equal(sent.task, task);
+  assert.equal(Object.hasOwn(sent, "subagent_lockout"), false);
+  const spawned = value(await spawn());
+  assert.equal(spawned.address, "t-new");
+  assert.equal(Object.hasOwn(spawned, "subagent_lockout"), false);
 });
 
 test("MCP launches a bound Worker and waits, reads, sends, and interrupts within its Space", { timeout: 12_000 }, async (t) => {
@@ -419,6 +638,10 @@ test("--allow-non-lead exposes the seven tools while retaining the Space checks"
 
 test("MCP reports Space-wide capacity, filters duties and sends fallback work without relabeling", async (t) => {
   const f = fixture(t);
+  registerSkills(f, {
+    plan: { requiresWrite: false, audience: "worker", clis: ["codex"], content: "Plan only for this round" },
+    inspect: { requiresWrite: false, audience: "both", clis: ["codex"], content: "Inspect only for this round" },
+  });
   editWorkers(f, (db) => {
     db["t-done"].labels["herdr.worker_duty"] = "pm";
     db["t-done"].labels["herdr.worker_role"] = "review";
@@ -437,16 +660,29 @@ test("MCP reports Space-wide capacity, filters duties and sends fallback work wi
   assert.equal(listed.team.duties.pm.liveWorkers, 1);
   assert.equal(listed.team.duties.pm.idleWorkers, 1);
   assert.deepEqual(listed.team.duties.pm.fallbackCandidates.map((w) => w.address), ["t-review"]);
-  const refused = await server.call("herdr_spawn_worker", { duty: "pm" });
+  const refused = await server.call("herdr_spawn_worker", { duty: "pm", skill: "plan", task: "只读需求拆解" });
   assertToolError(refused, /maxWorkers 4\/4.*pm slots 1\/1.*Reuse: t-done.*Fallback: t-review/);
   const tierOnly = await server.call("herdr_spawn_worker", { tier: "review" });
   assertToolError(tierOnly, /maxWorkers 4\/4.*Reuse: t-done \(pm\), t-review \(reviewer\)/);
   assert.equal(f.log().some(([cmd]) => cmd === "run"), false);
   assert.equal(value(await server.call("herdr_read_worker", { terminal: "t-review" })).collapsed, true);
   assert.equal(Object.hasOwn(value(await server.call("herdr_read_worker", { terminal: "t-done" })), "collapsed"), false);
-  assert.equal(value(await server.call("herdr_send_worker", { terminal: "t-review", task: "只读需求拆解" })).started, true);
+  const terminal = listed.team.duties.pm.fallbackCandidates[0].address;
+  const before = JSON.parse(readFileSync(f.database, "utf8"))[terminal].labels;
+  const send = async (args) => {
+    const result = value(await server.call("herdr_send_worker", { terminal, ...args }));
+    assert.equal(result.started, true);
+    editWorkers(f, (db) => { db[terminal].status.state = "done"; });
+    return result.task;
+  };
+  const planned = await send({ skill: "plan", task: "只读需求拆解" });
+  assert.match(planned, /skill `plan`.*\n.*\n\n## SKILL.md\nPlan only for this round\n\n## Task\n只读需求拆解$/);
+  const inspected = await send({ skill: "inspect", task: "独立审查" });
+  assert.match(inspected, /skill `inspect`.*\n.*\n\n## SKILL.md\nInspect only for this round\n\n## Task\n独立审查$/);
+  assert.doesNotMatch(inspected, /Plan only for this round/);
+  assert.equal(await send({ task: "  --Continue unchanged\n" }), "  --Continue unchanged\n");
   const after = JSON.parse(readFileSync(f.database, "utf8"));
-  assert.equal(after["t-review"].labels["herdr.worker_duty"], "reviewer");
+  assert.deepEqual(after[terminal].labels, before);
 });
 
 test("MCP honors the closest cwd roster and enforces a full duty even when the Space has seats", async (t) => {
@@ -563,7 +799,7 @@ test("collapsed metadata requires a Codex identity and a complete TUI tip line",
   assert.equal(value(await server.call("herdr_read_worker", { terminal: "t-done" })).collapsed, true);
 });
 
-test("write dispatch checks legacy argv instead of trusting an old write role label", async (t) => {
+test("write dispatch requires launch evidence when argv is available and only falls back to labels without argv", async (t) => {
   const f = fixture(t);
   editWorkers(f, (db) => {
     for (const address of ["t-write", "t-done"]) {
@@ -571,6 +807,7 @@ test("write dispatch checks legacy argv instead of trusting an old write role la
       db[address].labels["herdr.worker_duty"] = "coder";
     }
     db["t-write"].argv = ["codex", "--sandbox=read-only"];
+    db["t-write"].labels["herdr.worker_can_write"] = "true";
     delete db["t-done"].argv;
     db["t-done"].foreground.argv = ["codex", "-s", "workspace-write"];
     db["t-blocked"].cwd = f.work;
@@ -582,11 +819,15 @@ test("write dispatch checks legacy argv instead of trusting an old write role la
   const listed = value(await server.call("herdr_list_workers")).team;
   assert.equal(listed.duties.coder.liveWorkers, 3);
   assert.deepEqual(listed.duties.coder.idleCandidates, []);
-  for (const address of ["t-write", "t-done", "t-blocked"]) {
-    const send = await server.call("herdr_send_worker", { terminal: address, task: "Edit", require_write: true });
-    assertToolError(send, /verify write access/);
+  const send = (terminal) => server.call("herdr_send_worker", { terminal, task: "Edit", require_write: true });
+  for (const address of ["t-write", "t-done", "t-blocked"]) assertToolError(await send(address), /verify write access/);
+  for (const argv of [[], null, ["codex", null], ["/bin/zsh"], ["codex", "-s", "workspace-write", "--disable", "multi_agent"]]) {
+    editWorkers(f, (db) => { db["t-write"].argv = argv; });
+    assertToolError(await send("t-write"), /verify write access/);
   }
   assert.equal(f.log().some(([cmd]) => cmd === "send"), false);
+  editWorkers(f, (db) => { db["t-done"].labels["herdr.worker_can_write"] = "true"; });
+  assert.equal(value(await send("t-done")).started, true);
 });
 
 test("Codex config overrides preserve the configured role and dispatch only with effective write access", async (t) => {

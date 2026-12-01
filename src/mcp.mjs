@@ -1,7 +1,9 @@
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { createInterface } from "node:readline";
-import { expandHome, isRecord, loadTeamConfig, loadWorkersConfig, readJson, WORKER_PLACEMENTS, WORKER_ROLES } from "./config.mjs";
+import {
+  expandHome, isRecord, loadSkillsConfig, loadTeamConfig, loadWorkersConfig, readJson, WORKER_PLACEMENTS, WORKER_ROLES,
+} from "./config.mjs";
 import { isCommandInstalled } from "./launcher.mjs";
 import { rebalanceTabLayout } from "./layout.mjs";
 import {
@@ -32,6 +34,7 @@ const tools = [
   }),
   tool("herdr_spawn_worker", "Start a child Worker in the Lead's Space.", {
     tier: id, duty: id, model: id, effort: id, place: { ...id, enum: WORKER_PLACEMENTS }, cwd: id, task: text,
+    skill: id,
   }),
   tool("herdr_wait_workers", "Wait for a Worker or for the Lead's children to change state.", {
     terminal: id, children: { ...id, enum: ["any", "all"] }, timeout: count,
@@ -40,7 +43,7 @@ const tools = [
     terminal: id, lines: count,
   }, ["terminal"]),
   tool("herdr_send_worker", "Send a task to an idle or done Worker in the Lead's Space.", {
-    terminal: id, task: text, require_write: flag,
+    terminal: id, task: text, require_write: flag, skill: id, cwd: id,
   }, ["terminal", "task"]),
   tool("herdr_interrupt_worker", "Interrupt a Worker within the Lead's Space.", {
     terminal: id,
@@ -123,6 +126,13 @@ function createTools({ repoRoot, homeDir, env, hcBin }) {
       case "herdr_list_workers": {
         const config = loadWorkersConfig({ repoRoot, homeDir });
         const team = loadTeamConfig({ repoRoot, workersConfig: config, homeDir, cwd: args.cwd, targetDir: lead.targetDir });
+        let skillMetadata;
+        try {
+          const { exists, skills } = loadSkillsConfig({ homeDir });
+          if (exists) skillMetadata = { skills };
+        } catch (error) {
+          skillMetadata = { skills_error: error.message };
+        }
         const tiers = Object.fromEntries(Object.entries(config.tiers)
           .filter(([key, { role }]) => (
             (args.tier === undefined || key === args.tier) &&
@@ -142,6 +152,7 @@ function createTools({ repoRoot, homeDir, env, hcBin }) {
         return {
           defaultTier: config.defaultTier, defaultPlacement: config.defaultPlacement, tiers, workers,
           team: summarizeTeam(team, config, terminals, targetCwd),
+          ...skillMetadata,
         };
       }
       case "herdr_spawn_worker": {
@@ -150,7 +161,7 @@ function createTools({ repoRoot, homeDir, env, hcBin }) {
         const place = args.place ?? config.defaultPlacement;
         const spec = resolveWorkerSpawnSpec({
           ...opts, config, teamConfig: team, duty: args.duty, tier: args.tier, model: args.model, effort: args.effort, place,
-          cwd: args.cwd, task: args.task, spaceId: lead.spaceId,
+          cwd: args.cwd, task: args.task, skill: args.skill, spaceId: lead.spaceId,
           tabId: place === "pane" ? lead.tabId : undefined,
           parentTerminalId: lead.terminalId, json: true,
         });
@@ -169,6 +180,7 @@ function createTools({ repoRoot, homeDir, env, hcBin }) {
           address: started.address, cwd: spec.cwd, tier: spec.tier, role: spec.role,
           place: spec.place, labels: spec.labels,
           ...(spec.duty === undefined ? {} : { duty: spec.duty }), team_id: team.teamId,
+          ...(args.skill === undefined ? {} : { subagent_lockout: spec.subagent_lockout }),
           ...(started.first_message ? { first_message: started.first_message } : {}),
         };
       }
@@ -180,7 +192,10 @@ function createTools({ repoRoot, homeDir, env, hcBin }) {
       case "herdr_read_worker":
         return readWorker(args.terminal, { ...opts, lines: args.lines });
       case "herdr_send_worker":
-        return sendToWorker(args.terminal, args.task, { ...opts, requireWrite: args.require_write });
+        return sendToWorker(args.terminal, args.task, {
+          ...opts, requireWrite: args.require_write, skill: args.skill,
+          expectedCwd: args.cwd ?? (args.skill !== undefined ? lead.targetDir || undefined : undefined),
+        });
       case "herdr_interrupt_worker":
         return interruptWorker(args.terminal, opts);
       default:

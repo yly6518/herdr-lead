@@ -3,10 +3,13 @@ import { randomUUID } from "node:crypto";
 import { homedir } from "node:os";
 import { basename, isAbsolute, join, relative, resolve } from "node:path";
 import { promisify } from "node:util";
-import { canonicalPath, expandHome, interpolate, isRecord, isWithinDirectory, WORKER_PLACEMENTS, WORKER_ROLES } from "./config.mjs";
 import {
-  assertNoAgyAgentFlag, buildModelEffortArgs, buildWorkerRoleArgs, cliName, findExecutable, spawnWithSignals,
-  workerCanWrite, workerWriteCapability,
+  canonicalPath, expandHome, interpolate, isRecord, isWithinDirectory, loadSkillsConfig, loadTrustedSkill,
+  WORKER_PLACEMENTS, WORKER_ROLES,
+} from "./config.mjs";
+import {
+  assertNoAgyAgentFlag, buildModelEffortArgs, buildWorkerRoleArgs, cliName, findExecutable, hasWorkerArgDelimiter,
+  spawnWithSignals, workerCanWrite, workerSubagentLockout, workerWriteCapability,
 } from "./launcher.mjs";
 
 const exec = promisify(execFile);
@@ -17,6 +20,7 @@ const spaceLaunches = new Map();
 const unlistedWorkers = new Map();
 const WRITE_CAPABILITY = "herdr.worker_can_write";
 const launchWriteEvidence = Symbol("launchWriteEvidence");
+const CLI_BY_STATUS_APP = new Map([["claude-code", "claude"], ["codex", "codex"], ["antigravity", "agy"]]);
 const CODEX_TRANSCRIPT_TIP = /^[ \t]*└[ \t]+Tip:[ \t]+Press[ \t]+⌃t[ \t]+to[ \t]+open[ \t]+the[ \t]+full[ \t]+transcript\.?[ \t]*$/im;
 
 export const LEAD_ENV_KEYS = Object.freeze([
@@ -190,6 +194,37 @@ function requireLayoutId(value, place, label) {
   }
 }
 
+function requireSkillTask(skill, task) {
+  if (skill !== undefined && (typeof task !== "string" || task.trim().length === 0)) {
+    throw new Error("A Worker skill requires task text with at least one non-whitespace character.");
+  }
+}
+
+function loadWorkerSkill(id, { cli, skillsConfig, homeDir }) {
+  const skill = loadTrustedSkill(skillsConfig ?? loadSkillsConfig({ homeDir }), id);
+  if (skill.audience !== "worker" && skill.audience !== "both") {
+    throw new Error("Skill " + skill.id + " has audience " + skill.audience + " and cannot be dispatched to a Worker.");
+  }
+  if (!skill.clis.includes(cli)) {
+    throw new Error("Skill " + skill.id + " does not support Worker CLI " + (cli ?? "unknown") + ".");
+  }
+  return skill;
+}
+
+export function composeSkillTask(skill, task) {
+  if (skill === undefined) return task;
+  return [
+    "Use local trusted skill `" + skill.id + "` for this turn only. This replaces skill instructions from prior turns.",
+    "Execute this task as a single Agent. Do not spawn sub-agents.",
+    "",
+    "## SKILL.md",
+    skill.content,
+    "",
+    "## Task",
+    task,
+  ].join("\n");
+}
+
 export function resolveWorkerSpawnSpec({
   config,
   tier,
@@ -202,6 +237,8 @@ export function resolveWorkerSpawnSpec({
   spaceId,
   tabId,
   task,
+  skill,
+  skillsConfig,
   extraArgs = [],
   env = process.env,
   homeDir = homedir(),
@@ -210,6 +247,7 @@ export function resolveWorkerSpawnSpec({
   json = false,
   hcBin,
 }) {
+  requireSkillTask(skill, task);
   if (duty !== undefined) {
     if (!teamConfig || !Object.hasOwn(teamConfig.duties, duty)) throw new Error("Unknown team duty " + duty);
     const position = teamConfig.duties[duty];
@@ -241,14 +279,24 @@ export function resolveWorkerSpawnSpec({
   effort = effort === undefined ? tierConfig.effort : effort;
   const args = buildWorkerRoleArgs(workerCmd, { role, args: [...(tierConfig.args ?? []), ...extraArgs] });
   const workerArgs = [...buildModelEffortArgs(workerCmd, { model, effort, args })];
-  const agy = cliName(workerCmd) === "agy";
+  const workerCli = cliName(workerCmd);
+  const writeCapability = role === "review" ? "false" : workerWriteCapability(workerCmd, workerArgs);
+  const subagentLockout = workerSubagentLockout(workerCmd, workerArgs);
   if (task !== undefined) {
     if (typeof task !== "string") throw new Error("Worker task must be a string");
-    if (agy) workerArgs.push("-i");
-    else if (task.startsWith("-") && !workerArgs.includes("--")) workerArgs.push("--");
-    workerArgs.push(task);
+    const trustedSkill = skill === undefined ? undefined : loadWorkerSkill(skill, { cli: workerCli, skillsConfig, homeDir });
+    if (trustedSkill?.requiresWrite && (role !== "write" || writeCapability !== "true")) {
+      throw new Error("Skill " + skill + " requires a Worker with the write role and verified write access.");
+    }
+    const prompt = composeSkillTask(trustedSkill, task);
+    const needsDelimiter = workerCli === "claude" || workerCli === "codex" || task.startsWith("-");
+    if (workerCli === "agy") workerArgs.push("-i");
+    else if (needsDelimiter && !hasWorkerArgDelimiter(workerCmd, workerArgs)) {
+      workerArgs.push("--");
+    }
+    workerArgs.push(prompt);
   }
-  if (agy) assertNoAgyAgentFlag(workerArgs);
+  if (workerCli === "agy") assertNoAgyAgentFlag(workerArgs);
 
   const targetCwd = resolve(expandHome(cwd ?? env.HERDR_TARGET_DIR ?? process.cwd(), homeDir));
   const labels = { "herdr.space": spaceId };
@@ -258,7 +306,7 @@ export function resolveWorkerSpawnSpec({
   if (duty !== undefined) labels["herdr.worker_duty"] = duty;
   if (teamConfig?.teamId) labels["herdr.team_id"] = teamConfig.teamId;
   labels["herdr.worker_cli"] = basename(workerCmd);
-  labels[WRITE_CAPABILITY] = role === "review" ? "false" : workerWriteCapability(workerCmd, workerArgs);
+  labels[WRITE_CAPABILITY] = writeCapability;
   if (model != null) labels["herdr.worker_model"] = model;
   if (effort != null) labels["herdr.worker_effort"] = effort;
 
@@ -281,6 +329,7 @@ export function resolveWorkerSpawnSpec({
 
   return {
     tier, ...(duty === undefined ? {} : { duty }), role, requestedRole: role, place, cwd: targetCwd, labels,
+    subagent_lockout: subagentLockout,
     hcCmd: resolveHcBin({ hcBin, env, homeDir }),
     hcArgs, workerCmd, workerArgs, env: spawnEnv, strippedEnv: LEAD_ENV_KEYS,
   };
@@ -319,13 +368,12 @@ function isIdleWorker(worker) {
 
 function hasWriteEvidence(worker) {
   if (worker.labels?.["herdr.worker_role"] !== "write") return false;
-  if (Object.hasOwn(worker.labels, WRITE_CAPABILITY)) return worker.labels[WRITE_CAPABILITY] === "true";
+  const labeledWritable = worker.labels[WRITE_CAPABILITY] === "true";
+  if (Object.hasOwn(worker.labels, WRITE_CAPABILITY) && !labeledWritable) return false;
   // listSpaceTerminals computes this from hc get without exporting the launch argv in MCP output.
-  if (worker[launchWriteEvidence] !== undefined) return worker[launchWriteEvidence];
-  // Older role labels describe only the configured tier. Use the launch argv if hc retained it.
-  const argv = worker.argv;
-  return Array.isArray(argv) && argv.length > 0 && argv.every((arg) => typeof arg === "string") &&
-    workerCanWrite(argv[0], argv.slice(1));
+  if (worker.argv === undefined) return worker[launchWriteEvidence] ?? labeledWritable;
+  const argv = workerLaunchArgv(worker);
+  return argv !== undefined && workerCanWrite(argv[0], argv.slice(1)) && worker[launchWriteEvidence] !== false;
 }
 
 function reuseCandidates(team, members, { duty, tier, role, cwd }) {
@@ -429,8 +477,10 @@ async function quotaSnapshot(spaceId, opts) {
         pending.delete(id);
         pending.set(address, reservation);
       }
+      const effectiveLabels = { ...reservation, ...labels };
       rows.push({
-        address, state, status, turn, cwd, labels: { ...reservation, ...labels },
+        address, state, status, turn, cwd, labels: effectiveLabels,
+        [launchWriteEvidence]: hasWriteEvidence({ ...terminal, labels: effectiveLabels }),
         foreground: { name: terminal.foreground?.argv?.[0] ?? terminal.foreground?.name ?? terminal.argv?.[0] },
       });
     }
@@ -534,13 +584,49 @@ export async function readWorker(terminalId, { lines = 80, ...opts } = {}) {
   };
 }
 
-function terminalIsShell(terminal) {
-  const cmd = terminal.foreground?.argv?.[0] ?? terminal.foreground?.name ?? terminal.argv?.[0];
+function isShellCommand(cmd) {
   return typeof cmd === "string" &&
     /^(?:sh|bash|dash|zsh|fish|ksh|csh|tcsh|nu|cmd|powershell|pwsh)$/.test(cliName(cmd).replace(/^-/, ""));
 }
 
-export async function sendToWorker(terminalId, text, { requireWrite = false, ...opts } = {}) {
+function terminalIsShell(terminal) {
+  return isShellCommand(terminal.foreground?.argv?.[0] ?? terminal.foreground?.name ?? terminal.argv?.[0]);
+}
+
+function terminalLaunchCommand(terminal) {
+  const cmd = Array.isArray(terminal.argv) ? terminal.argv[0] : undefined;
+  return typeof cmd === "string" && cmd.trim() && !isShellCommand(cmd.trim()) ? cmd : undefined;
+}
+
+function workerLaunchArgv(terminal) {
+  if (terminalLaunchCommand(terminal) && terminal.argv.every((arg) => typeof arg === "string")) return terminal.argv;
+}
+
+function terminalWorkerCli(terminal, address) {
+  const sources = [
+    terminal.labels?.["herdr.worker_cli"], terminalLaunchCommand(terminal), CLI_BY_STATUS_APP.get(terminal.status?.app),
+  ].filter((value) => typeof value === "string" && value.trim());
+  const clis = new Set(sources.map((value) => cliName(value.trim())).filter(Boolean));
+  if (clis.size > 1) throw new Error("Conflicting CLI sources for Worker " + address + ": " + [...clis].join(", ") + ".");
+  return clis.values().next().value;
+}
+
+function verifySkillTarget(terminal, { address, expectedCwd, homeDir }) {
+  if (!Object.hasOwn(terminal.labels ?? {}, "herdr.worker_tier")) {
+    throw new Error("Terminal " + address + " is not a managed Worker (missing herdr.worker_tier).");
+  }
+  if (typeof expectedCwd !== "string" || !expectedCwd.trim() || expectedCwd.includes("\0")) {
+    throw new Error("Skill dispatch requires a nonempty Worker cwd path. Pass cwd (--cwd in CLI) or set HERDR_TARGET_DIR.");
+  }
+  const expected = canonicalPath(resolve(expandHome(expectedCwd, homeDir)));
+  const actual = workerDirectory(terminal);
+  if (actual === undefined || relative(expected, actual) !== "") {
+    throw new Error("Worker " + address + " does not match the expected cwd " + expected + ".");
+  }
+}
+
+export async function sendToWorker(terminalId, text, { requireWrite = false, skill, skillsConfig, expectedCwd, ...opts } = {}) {
+  requireSkillTask(skill, text);
   if (typeof text !== "string") throw new Error("Worker task must be a string.");
   const terminal = await getTerminal(terminalId, opts);
   const address = terminalAddress(terminal, terminalId, opts.localOnly);
@@ -549,21 +635,28 @@ export async function sendToWorker(terminalId, text, { requireWrite = false, ...
   if (!status || terminalIsShell(terminal)) {
     throw new Error("Terminal " + address + " is a bare shell or has no agent status.");
   }
+  if (skill !== undefined) verifySkillTarget(terminal, { address, expectedCwd, homeDir: opts.homeDir });
+  const cli = terminalWorkerCli(terminal, address);
+  const trustedSkill = skill === undefined ? undefined : loadWorkerSkill(skill, { cli, skillsConfig, homeDir: opts.homeDir });
+  const needsWrite = Boolean(requireWrite || trustedSkill?.requiresWrite);
   const labels = terminal.labels ?? {};
   const review = (labels["herdr.worker_role"] ?? labels["herdr.worker_tier"]) === "review";
-  if (requireWrite && review) throw new Error("Worker " + address + " has the review role and cannot receive a write task.");
-  if (requireWrite && !hasWriteEvidence(terminal)) throw new Error("Cannot verify write access for Worker " + address + ".");
+  if (needsWrite && review) throw new Error("Worker " + address + " has the review role and cannot receive a write task.");
+  if (needsWrite && !hasWriteEvidence(terminal)) throw new Error("Cannot verify write access for Worker " + address + ".");
   if (status !== "idle" && status !== "done") {
     throw new Error("Worker " + address + " is " + status + ". Send requires idle or done.");
   }
 
   const args = ["send", "--json"];
   if (status === "idle") args.push("--if", "idle");
-  args.push("--", address, text);
+  args.push("--", address, composeSkillTask(trustedSkill, text));
   if (pendingSends.has(address)) throw new Error("A send to Worker " + address + " is already pending.");
   pendingSends.add(address);
   try {
-    return await runHcJson(args, opts);
+    const result = await runHcJson(args, opts);
+    if (trustedSkill === undefined) return result;
+    const argv = workerLaunchArgv(terminal);
+    return { ...result, subagent_lockout: argv ? workerSubagentLockout(argv[0], argv.slice(1)) : "unverified" };
   } finally {
     pendingSends.delete(address);
   }

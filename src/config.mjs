@@ -3,22 +3,14 @@ import {
   constants, copyFileSync, lstatSync, mkdirSync, readFileSync, realpathSync, renameSync, statSync, unlinkSync,
 } from "node:fs";
 import { homedir } from "node:os";
-import { basename, dirname, isAbsolute, join, relative, resolve, sep, win32 } from "node:path";
+import { basename, dirname, isAbsolute, join, relative, resolve, win32 } from "node:path";
+import { expandHome, isArgument, isNonemptyString, isRecord, isWithinDirectory, onlyFields } from "./config-utils.mjs";
+
+export { expandHome, isRecord, isWithinDirectory } from "./config-utils.mjs";
+export { loadSkillsConfig, loadTrustedSkill } from "./skills.mjs";
 
 export const WORKER_PLACEMENTS = Object.freeze(["pane", "tab", "peek"]);
 export const WORKER_ROLES = Object.freeze(["write", "review"]);
-
-export function expandHome(path, homeDir = homedir()) {
-  if (path === "~") return homeDir;
-  if (path.startsWith("~/") || (process.platform === "win32" && path.startsWith("~\\"))) {
-    return join(homeDir, path.slice(2));
-  }
-  return path;
-}
-
-export function isRecord(value) {
-  return value !== null && typeof value === "object" && !Array.isArray(value);
-}
 
 export function readJson(path, { optional = false } = {}) {
   let contents;
@@ -34,14 +26,6 @@ export function readJson(path, { optional = false } = {}) {
   } catch (error) {
     throw new Error("Invalid JSON in " + path + ": " + error.message, { cause: error });
   }
-}
-
-function isArgument(value) {
-  return typeof value === "string" && !value.includes("\0");
-}
-
-function isNonemptyString(value) {
-  return isArgument(value) && value.trim().length > 0;
 }
 
 export function validateModelEffort({ model, effort }, label) {
@@ -147,18 +131,6 @@ export function loadAgentsConfig(options) {
 
 export function loadWorkersConfig(options) {
   return loadProfiles(options, "workers.json", "tiers", validateWorkersConfig);
-}
-
-export function isWithinDirectory(root, path) {
-  const rel = relative(root, path);
-  return !isAbsolute(rel) && rel !== ".." && !rel.startsWith(".." + sep);
-}
-
-function onlyFields(object, fields, label) {
-  if (!isRecord(object)) throw new Error(label + " must be an object");
-  for (const key of Object.keys(object)) {
-    if (!fields.includes(key)) throw new Error(label + ": unknown field " + key);
-  }
 }
 
 function positiveInteger(value, label) {

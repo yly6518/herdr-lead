@@ -4,7 +4,8 @@ import { constants, homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
-  expandHome, initTeamConfig, loadAgentsConfig, loadTeamConfig, loadWorkersConfig, WORKER_PLACEMENTS,
+  expandHome, initTeamConfig, loadAgentsConfig, loadSkillsConfig, loadTeamConfig, loadTrustedSkill, loadWorkersConfig,
+  WORKER_PLACEMENTS,
 } from "../src/config.mjs";
 import { isCommandInstalled, installLead, uninstallLead } from "../src/install.mjs";
 import { launchLead, resolveLaunchSpec } from "../src/launcher.mjs";
@@ -18,13 +19,14 @@ import {
 const HELP = "Usage:\n" +
   "  herdr-lead list\n" +
   "  herdr-lead workers [--json]\n" +
+  "  herdr-lead skills [--json]\n" +
   "  herdr-lead team [init] [--cwd <dir>] [--force] [--json]\n" +
   "  herdr-lead spawn [--duty <name>] [--tier <name>] [--model <m>] [--effort <e>] [--place pane|tab|peek]\n" +
-  "                   [--cwd <dir>] [--space <id>] [--tab <id>] [--parent <id>] [--task <text>]\n" +
+  "                   [--cwd <dir>] [--space <id>] [--tab <id>] [--parent <id>] [--task <text>] [--skill <id>]\n" +
   "                   [--json] [--dry-run] [-- <extra-args...>]\n" +
   "  herdr-lead wait [<terminal>] [--children any|all] [--timeout <sec>] [--lead <id>] [--json]\n" +
   "  herdr-lead read <terminal> [--lines <n>] [--lead <id>] [--json]\n" +
-  "  herdr-lead send <terminal> <text> [--require-write] [--lead <id>] [--json]\n" +
+  "  herdr-lead send <terminal> <text> [--skill <id>] [--cwd <dir>] [--require-write] [--lead <id>] [--json]\n" +
   "  herdr-lead interrupt <terminal> [--lead <id>] [--json]\n" +
   "  herdr-lead rebalance [--lead <id>] [--space <id>] [--tab <id>] [--json]\n" +
   "  herdr-lead mcp [--allow-non-lead]\n" +
@@ -145,6 +147,21 @@ function listWorkers(args) {
   }
 }
 
+function listSkills(args) {
+  const { options } = readOptions(args, { "--json": "flag" });
+  const config = loadSkillsConfig({ homeDir });
+  const entries = Object.entries(config.skills);
+  for (const [id] of entries) loadTrustedSkill(config, id);
+  if (options["--json"]) {
+    console.log(JSON.stringify(config, null, 2));
+    return;
+  }
+  if (!entries.length) console.log("No local skills registered.");
+  for (const [id, { audience, clis, requiresWrite, when }] of entries) {
+    console.log([id, "audience=" + audience, "clis=" + clis.join(","), "requiresWrite=" + requiresWrite, when ?? ""].join("\t"));
+  }
+}
+
 function exitWithResult({ code, signal }) {
   if (signal) {
     process.exitCode = 128 + (constants.signals[signal] ?? 0);
@@ -187,7 +204,7 @@ async function runWorker(args) {
   const { options, extraArgs } = readOptions(args, {
     "--duty": "value", "--tier": "value", "--model": "value", "--effort": "value", "--place": "value",
     "--cwd": "value", "--space": "value", "--tab": "value", "--parent": "value",
-    "--task": "text", "--dry-run": "flag", "--json": "flag",
+    "--task": "text", "--skill": "value", "--dry-run": "flag", "--json": "flag",
   }, true);
   const config = loadWorkersConfig({ repoRoot, homeDir });
   const team = loadTeamConfig({
@@ -220,6 +237,7 @@ async function runWorker(args) {
     spaceId,
     tabId,
     task: options["--task"],
+    skill: options["--skill"],
     parentTerminalId,
     json: options["--json"] || shouldRebalance,
     extraArgs,
@@ -279,7 +297,7 @@ async function runRebalance(args) {
 const CONTROL_OPTIONS = {
   wait: { "--children": "value", "--timeout": "value" },
   read: { "--lines": "value" },
-  send: { "--require-write": "flag" },
+  send: { "--require-write": "flag", "--skill": "value", "--cwd": "value" },
   interrupt: {},
 };
 
@@ -308,7 +326,10 @@ async function runControl(command, args) {
       ...opts, lines: options["--lines"] === undefined ? undefined : Number(options["--lines"]),
     });
   } else if (command === "send") {
-    result = await sendToWorker(terminal, text, { ...opts, requireWrite: options["--require-write"] });
+    result = await sendToWorker(terminal, text, {
+      ...opts, requireWrite: options["--require-write"], skill: options["--skill"],
+      expectedCwd: options["--cwd"] ?? lead.targetDir,
+    });
   } else {
     result = await interruptWorker(terminal, opts);
   }
@@ -335,6 +356,7 @@ async function main([command, ...args]) {
   }
 
   if (command === "workers") return listWorkers(args);
+  if (command === "skills") return listSkills(args);
   if (command === "team") return runTeam(args);
   if (command === "spawn") return runWorker(args);
   if (command === "rebalance") return runRebalance(args);

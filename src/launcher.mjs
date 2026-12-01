@@ -50,6 +50,12 @@ function isOption(arg) {
   return arg !== "-" && arg.startsWith("-");
 }
 
+function readOption(args, index, token = args[index]) {
+  const name = token.startsWith("--") ? token.split("=", 1)[0] : token.slice(0, 2);
+  const value = name === token ? args[index + 1] : token.slice(name.length).replace(/^=/, "");
+  return { name, value };
+}
+
 function normalizeAgyOption(arg) {
   // Go accepts either dash prefix for the same flag name.
   return isOption(arg) && !arg.startsWith("--") ? "-" + arg : arg;
@@ -69,6 +75,15 @@ function findOptionIndices(args, optionsWithValue, onOperand) {
     if (optionsWithValue.has(arg)) index += 1;
   }
   return indices;
+}
+
+export function hasWorkerArgDelimiter(cmd, args) {
+  const cli = cliName(cmd);
+  const takesValue = cli === "codex" ? CODEX_OPTIONS_WITH_VALUE : WORKER_MODE_DEFAULTS.get(cli)?.optionsWithValue;
+  if (!takesValue) return args.includes("--");
+  const lastOption = findOptionIndices(args, takesValue).at(-1) ?? -1;
+  // A required option value can itself be "--".
+  return args.includes("--", lastOption + (takesValue.has(args[lastOption]) ? 2 : 1));
 }
 
 function findAgyOptions(args) {
@@ -124,7 +139,7 @@ function codexConfigWriteCapability(assignment = "") {
   const equals = assignment.indexOf("=");
   if (equals < 1) return "unknown";
   const key = assignment.slice(0, equals).trim();
-  const root = /^(?:([\w-]+)|"([\w-]+)"|'([\w-]+)')\s*(\.|$)/.exec(key);
+  const root = CODEX_CONFIG_ROOT.exec(key);
   if (!root) return "unknown";
   const name = root[1] ?? root[2] ?? root[3];
   if (name === "sandbox_mode" && !root[4]) {
@@ -145,6 +160,14 @@ function codexOptionWriteCapability(name, token, value) {
   return SAFE_WORKER_OPTIONS.codex.has(name) ? undefined : "unknown";
 }
 
+function claudeDisallowedTools(args, index, { name, value }) {
+  const next = args[index + (args[index] === name ? 2 : 1)];
+  // A second operand can also be consumed by Claude's variadic option.
+  if (value === undefined || (next !== undefined && !isOption(next))) return [];
+  const tools = value.split(",").map((tool) => tool.trim());
+  return tools.every(Boolean) ? tools : [];
+}
+
 export function workerWriteCapability(cmd, args) {
   const cli = cliName(cmd);
   const mode = WORKER_MODE_DEFAULTS.get(cli);
@@ -160,8 +183,8 @@ export function workerWriteCapability(cmd, args) {
   let uncertain = sessionCommand;
   for (const index of indices) {
     const token = tokens[index];
-    const name = token.startsWith("--") ? token.split("=", 1)[0] : token.slice(0, 2);
-    const value = name === token ? args[index + 1] : token.slice(name.length).replace(/^=/, "");
+    const option = readOption(args, index, token);
+    const { name, value } = option;
     if (cli === "codex") {
       const capability = codexOptionWriteCapability(name, token, value);
       if (capability === "false") return "false";
@@ -179,7 +202,10 @@ export function workerWriteCapability(cmd, args) {
         uncertain = true;
       }
       // Go boolean flags can be repeated. Evaluate their final value below.
-    } else if (!SAFE_WORKER_OPTIONS[cli].has(name)) {
+    } else if (cli === "claude" && CLAUDE_DISALLOWED_TOOLS_OPTIONS.has(name)) {
+      const tools = claudeDisallowedTools(args, index, option);
+      if (!tools.length || !tools.every((tool) => SAFE_CLAUDE_DISALLOWED_TOOLS.has(tool))) uncertain = true;
+    } else if (!SAFE_WORKER_OPTIONS[cli].has(name) || (name === CLAUDE_DISABLE_SLASH_COMMANDS && token !== name)) {
       uncertain = true;
     }
   }
@@ -192,10 +218,61 @@ export function workerCanWrite(cmd, args) {
   return workerWriteCapability(cmd, args) === "true";
 }
 
+function codexSubagentsDisabled(args) {
+  const disabled = new Set();
+  for (const index of findOptionIndices(args, CODEX_OPTIONS_WITH_VALUE)) {
+    const { name, value } = readOption(args, index);
+    if (name === "--enable" || name === "-p" || name === "--profile") return false;
+    if (name !== "-c" && name !== "--config") continue;
+    const equals = value?.indexOf("=") ?? -1;
+    if (equals < 1) return false;
+    const key = value.slice(0, equals).trim();
+    if (!CODEX_SUBAGENT_FEATURE_KEYS.has(key)) {
+      const root = CODEX_CONFIG_ROOT.exec(key);
+      if (!root || (root[1] ?? root[2] ?? root[3]) === "features") return false;
+      continue;
+    }
+    const setting = value.slice(equals + 1).trim();
+    if (setting === "false") disabled.add(key);
+    else if (setting === "true") disabled.delete(key);
+    else return false;
+  }
+  return disabled.size === CODEX_SUBAGENT_FEATURE_KEYS.size;
+}
+
+function claudeSubagentsDisabled(args) {
+  let slashCommandsDisabled = false;
+  let disallowed = [];
+  for (const index of findOptionIndices(args, WORKER_MODE_DEFAULTS.get("claude").optionsWithValue)) {
+    const option = readOption(args, index);
+    if (option.name === CLAUDE_DISABLE_SLASH_COMMANDS) {
+      if (args[index] !== CLAUDE_DISABLE_SLASH_COMMANDS) return false;
+      slashCommandsDisabled = true;
+    } else if (CLAUDE_DISALLOWED_TOOLS_OPTIONS.has(option.name)) {
+      disallowed = claudeDisallowedTools(args, index, option);
+    }
+  }
+  return slashCommandsDisabled && disallowed.includes("Agent") && disallowed.includes("Workflow");
+}
+
+export function workerSubagentLockout(cmd, args) {
+  const cli = cliName(cmd);
+  const disabled = (cli === "codex" && codexSubagentsDisabled(args)) || (cli === "claude" && claudeSubagentsDisabled(args));
+  return disabled ? "disabled" : "unverified";
+}
+
+const CODEX_CONFIG_ROOT = /^(?:([\w-]+)|"([\w-]+)"|'([\w-]+)')\s*(\.|$)/;
+const CODEX_SUBAGENT_FEATURE_KEYS = new Set(["features.multi_agent", "features.multi_agent_v2"]);
+const CLAUDE_DISABLE_SLASH_COMMANDS = "--disable-slash-commands";
+const CLAUDE_DISALLOWED_TOOLS_OPTIONS = new Set(["--disallowedTools", "--disallowed-tools"]);
+const SAFE_CLAUDE_DISALLOWED_TOOLS = new Set(["Agent", "Task", "Workflow"]);
 const SAFE_WORKER_OPTIONS = {
   codex: new Set(["--no-daemon", "-m", "--model", "-a", "--ask-for-approval", "-i", "--image", "--add-dir", "--search"]),
   agy: new Set(["--model", "--effort", "--add-dir", "--i", "--p", "--print", "--prompt", "--prompt-interactive"]),
-  claude: new Set(["--model", "--effort", "--add-dir", "--append-system-prompt", "--system-prompt", "-n", "--name"]),
+  claude: new Set([
+    "--model", "--effort", "--add-dir", "--append-system-prompt", "--system-prompt", "-n", "--name",
+    CLAUDE_DISABLE_SLASH_COMMANDS,
+  ]),
 };
 
 export function buildWorkerRoleArgs(cmd, { role, args = [] }) {

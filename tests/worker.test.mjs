@@ -175,7 +175,7 @@ test("four worker tiers translate to Codex flags with optional launch overrides"
   });
   assert.deepEqual(override.workerArgs, [
     "--no-daemon", "-m", "other", "-c", 'model_reasoning_effort="low"',
-    "-s", "workspace-write", "-a", "never", "-m", "last", "Read this",
+    "-s", "workspace-write", "-a", "never", "-m", "last", "--", "Read this",
   ]);
   assert.equal(override.labels["herdr.worker_model"], "other");
   assert.equal(override.labels["herdr.worker_effort"], "low");
@@ -234,6 +234,7 @@ test("Antigravity workers stay idle without a task, preserve prompts, and reject
   const configured = ["--model", "standard", "--effort", "low", "--mode", "accept-edits", "--quiet"];
   assert.deepEqual(standby.workerArgs, configured);
   assert.equal(standby.labels["herdr.worker_cli"], "AGY.EXE");
+  assert.equal(standby.subagent_lockout, "unverified");
   for (const task of ["--some task", "--agent=other"]) {
     assert.deepEqual(resolveWorkerSpawnSpec({ ...base, task }).workerArgs, [...configured, "-i", task]);
   }
@@ -242,6 +243,46 @@ test("Antigravity workers stay idle without a task, preserve prompts, and reject
   }
   config.tiers.fast.args = ["--agent=other"];
   assert.throws(() => resolveWorkerSpawnSpec(base), /does not accept --agent/);
+});
+
+test("Claude first tasks start after an argv delimiter and cannot affect write evidence", () => {
+  const flags = ["--disable-slash-commands", "--disallowedTools", "Agent,Workflow"];
+  const config = {
+    defaultTier: "default", defaultPlacement: "peek", tiers: { default: { cmd: "claude", args: flags } },
+  };
+  const base = { config, spaceId: "sp", env: {} };
+  const args = ["--permission-mode", "acceptEdits", ...flags];
+  assert.deepEqual(resolveWorkerSpawnSpec(base).workerArgs, args);
+  for (const extraArgs of [[], ["--"], ["--append-system-prompt", "--"]]) {
+    const spec = resolveWorkerSpawnSpec({ ...base, extraArgs, task: "Write" });
+    const options = extraArgs.length === 1 ? [] : extraArgs;
+    assert.deepEqual(spec.workerArgs, [...args, ...options, "--", "Write"]);
+    assert.equal(spec.labels["herdr.worker_can_write"], "true");
+    assert.equal(spec.subagent_lockout, "disabled");
+  }
+  const spec = resolveWorkerSpawnSpec({ ...base, task: "--permission-mode=acceptEdits", extraArgs: ["--disallowedTools=Write"] });
+  assert.deepEqual(spec.workerArgs.slice(-3), ["--disallowedTools=Write", "--", "--permission-mode=acceptEdits"]);
+  assert.equal(spec.labels["herdr.worker_can_write"], "unknown");
+  assert.equal(spec.subagent_lockout, "unverified");
+});
+
+test("every Codex first task follows an argv delimiter", () => {
+  const config = loadWorkersConfig({ repoRoot, userConfigPath: null });
+  const base = { config, spaceId: "sp", place: "peek", env: {} };
+  const flags = ["-c", "features.multi_agent=false", "-c", "features.multi_agent_v2=false"];
+  for (const task of ["cloud-tasks", "review", "resume", "exec", "e", "--literal-task", "Read this", ""]) {
+    const spec = resolveWorkerSpawnSpec({ ...base, task, extraArgs: flags });
+    assert.deepEqual(spec.workerArgs.slice(-2), ["--", task]);
+    assert.equal(spec.labels["herdr.worker_can_write"], "true");
+    assert.equal(spec.subagent_lockout, "disabled");
+  }
+  const delimited = resolveWorkerSpawnSpec({ ...base, task: "review", extraArgs: ["--"] });
+  assert.deepEqual(delimited.workerArgs.slice(-2), ["--", "review"]);
+  assert.equal(delimited.workerArgs.includes("--", delimited.workerArgs.indexOf("--") + 1), false);
+  config.tiers.default.cmd = "/tool/bin/CODEX.EXE";
+  const withOptionValue = resolveWorkerSpawnSpec({ ...base, task: "Review the code", extraArgs: ["--model", "--"] });
+  assert.deepEqual(withOptionValue.workerArgs.slice(-4), ["--model", "--", "--", "Review the code"]);
+  assert.equal(withOptionValue.subagent_lockout, "unverified");
 });
 
 test("worker env strips Lead markers after applying tier env without mutating caller env", (t) => {

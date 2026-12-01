@@ -97,12 +97,13 @@ Worker 在终端完成本轮总结即可结束回合。编码总结列改动、�
 | `herdr-lead install [--agents a,b] [--all] [--no-agy-global-mcp] [--force] [--dry-run]` | 安装工作区、启动入口并注册 Desktop 菜单。用 `--agents agy,codex` 指定子集，或用 `--all` 选择全部配置。加 `--force` 前先预览覆盖范围。 |
 | `herdr-lead <agent-key> [--target <dir>] [--dry-run] [-- <extra-args...>]` | 从当前或指定项目启动 Lead，`--` 后的参数传给该 CLI。 |
 | `herdr-lead workers [--json]` | 查看 Worker 档位与配置；`--json` 供脚本读取。 |
+| `herdr-lead skills [--json]` | 校验并列出本机登记的技能。 |
 | `herdr-lead team [init] [--cwd <dir>] [--force] [--json]` | 查看生效编制，或在指定目录初始化项目模板。 |
-| `herdr-lead spawn [--duty <name>] [--tier <tier>] [--model <m>] [--effort <e>] [--place <place>] [--cwd <dir>] [--space <id>] [--tab <id>] [--task <text>] [--dry-run] [-- <extra-args...>]` | 在目标项目启动 Worker。默认档为 `default`，默认位置为 `pane`，另支持 `tab`、`peek`。省略 `--task` 可启动待机 Worker。 |
+| `herdr-lead spawn [--duty <name>] [--tier <tier>] [--model <m>] [--effort <e>] [--place <place>] [--cwd <dir>] [--space <id>] [--tab <id>] [--task <text>] [--skill <id>] [--dry-run] [-- <extra-args...>]` | 在目标项目启动 Worker。默认档为 `default`，默认位置为 `pane`，另支持 `tab`、`peek`。省略 `--task` 可启动待机 Worker。 |
 | `herdr-lead rebalance [--lead <id>] [--space <id>] [--tab <id>] [--json]` | 手动将当前 Tab 的窗格重排为平衡网格。 |
 | `herdr-lead wait` | 等待 Worker 状态变化或用户新消息；收到事件后读取对应轮次。 |
 | `herdr-lead read` | 读取指定 Worker 的终端输出。 |
-| `herdr-lead send` | 由 Lead 向指定 Worker 投递任务或返修要求。 |
+| `herdr-lead send <terminal> <text> [--skill <id>] [--cwd <dir>] [--require-write]` | 由 Lead 向指定 Worker 投递任务或返修要求。 |
 | `herdr-lead interrupt` | 中断指定 Worker 当前执行的任务。 |
 | `herdr-lead mcp [--allow-non-lead]` | 启动供 Lead 客户端连接的本地 MCP 服务。 |
 | `herdr-lead uninstall [--dry-run]` | 预览或执行卸载。 |
@@ -169,6 +170,34 @@ herdr-lead spawn --tier default --model gpt-6.2-astra --effort medium --task '�
 例如 `herdr-lead spawn --duty coder --tier deep --dry-run` 可预览开发岗。省略岗位时，唯一匹配的档位自动归岗，共用的 `review` 档只计入总额。Space 总席位涵盖其他团队和旧窗口，各岗位的席位仅统计本团队成员。
 
 满员时优先复用同岗，再按 `fallback` 顺序派单顶班。候选窗必须位于本次任务的工作目录。写任务还要求启动参数能确认写权限，即使配置了 `write` 档位，只读或无法判定的权限覆写也会排除该窗口。默认 `pm` 与 `reviewer` 可互代，独立审查须避开原写入窗。
+
+### 本机受信技能
+
+在 `~/.config/herdr-lead/skills.json` 登记自己信任的技能，正文存为 `~/.config/herdr-lead/skills/<id>/SKILL.md`。ID 使用 1 至 32 个小写字母、数字、下划线或连字符，以字母或数字开头。清单和正文各限 65536 字节，每个技能目录只能包含这一份非空 UTF-8 正文，禁止 NUL 字节。程序检查托管目录和文件是否为符号链接，前提是本机 `~/.config/herdr-lead` 及其父目录的写权限受控。可用 64 位小写十六进制的 `sha256` 校验原始字节，用 `when` 记录适用场景。
+
+```json
+{
+  "version": 1,
+  "skills": {
+    "review-checklist": {
+      "requiresWrite": false,
+      "audience": "worker",
+      "clis": ["codex", "claude"],
+      "when": "审查测试覆盖和权限边界"
+    }
+  }
+}
+```
+
+`herdr-lead skills --json` 校验单文件和可选摘要，只列元数据。`herdr_list_workers` 在清单有效时返回 `skills`，遇到损坏或不可读的清单时返回 `skills_error` 和普通 Worker 盘点。CLI 用 `--skill <id>`，MCP 用 `skill`，两种派工方式都要求非空任务。Lead MCP 默认只对 Lead 会话开放，操作限于当前 Space。派工会检查技能受众、目标 CLI 和实际写权限。`requiresWrite: true` 只允许 `worker` 受众和已核实可写的 `write` 窗。
+
+带技能的发送只接受有 `herdr.worker_tier` 标签的托管 Worker。通过 MCP 的 `cwd` 或 CLI 的 `--cwd` 指定目标目录，省略时使用 Lead 的 `HERDR_TARGET_DIR`。缺少目标目录时拒绝发送。校验要求 Worker 的实际目录与目标目录解析后完全一致。
+
+技能正文只随本轮任务投递，并要求 Worker 以单 Agent 执行。复用或顶班时按本轮任务选择技能，省略 `skill` 时原样发送。`spawn --dry-run`、带技能的 MCP 新建结果及带技能的发送结果会返回 `subagent_lockout`。`disabled` 表示检测到对应启动参数，`unverified` 表示无法从启动参数核实。运行时禁派生由实际 CLI 执行，需要时在本机 `~/.config/herdr-lead/workers.json` 的档位 `args` 中配置。
+
+- Codex 使用 `-c features.multi_agent=false -c features.multi_agent_v2=false`。
+- Claude Code 使用 `--disable-slash-commands --disallowedTools Agent,Task,Workflow`。
+- Antigravity 的交互禁派生参数尚未核实。沿用默认 `agy` 会话与标准 1× 配额路径，禁用 `--agent`。
 
 ## CLI 适配分级
 

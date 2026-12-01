@@ -12,6 +12,14 @@ description: Herdr 主理人按角色在当前 Space 派工，通过 wait 和 re
 3. 从 `herdr_list_workers` 的 `team` 读取生效的 `.herdr/team.json`、岗位配额和可选协作说明 `guidePath`（默认 `.herdr/team.md`）。先复用同 Space、同项目或指定 worktree、处于 `idle` 或 `done` 且已收齐输出的同岗位 Worker。核对角色、档位、CLI、模型和 effort，避开人工接管的终端。有空位时按需带 `duty` 启动，待机可省略 `task`。满员时不新开、不关窗，按 `fallback` 顺序用 `herdr_send_worker` 将任务交给最近的合格空闲岗，保留原岗位标签，无人可接则等待。写任务设置 `require_write: true`，独立审查避开原写入窗。
 4. 任务写明目标、独占文件、接口和验收命令。并行任务各自拥有不同文件。要求 Worker 在自己终端输出改动、测试命令、退出码和未验证项，随后结束回合。执行任务无需调用编排工具。
 
+## 本机受信技能
+
+`herdr_list_workers` 的 `skills` 来自 `~/.config/herdr-lead/skills.json`。遇到 `skills_error` 时仍可盘点和派发普通任务。正文只从 `~/.config/herdr-lead/skills/<id>/SKILL.md` 加载，可用 `herdr-lead skills --json` 校验单文件及配置的 `sha256`。目录防链接以本机 `~/.config/herdr-lead` 及其父目录写权限受控为前提。
+
+Lead MCP 默认只对 Lead 会话开放，操作限于当前 Space。派工会核验技能受众、目标 CLI 和实际写权限。`herdr_spawn_worker` 与 `herdr_send_worker` 传 `skill` 和非空 `task`，CLI 对应用 `--skill <id>`。技能仅用于当前轮次，复用与顶班时应重新选择。写技能在 `require_write: false` 时仍须通过写权限核验。
+
+Worker 以单 Agent 执行本轮任务，禁止派生子 Agent。带技能新建和派单的 `subagent_lockout` 为 `disabled` 时表示检测到禁派生启动参数，`unverified` 表示无法核实。运行时禁派生需要用户在本机 `~/.config/herdr-lead/workers.json` 配置档位参数。Codex 可用 `-c features.multi_agent=false -c features.multi_agent_v2=false`，Claude Code 可用 `--disable-slash-commands --disallowedTools Agent,Task,Workflow`。Antigravity 的交互禁派生参数尚未核实，沿用默认 `agy` 会话与标准 1× 配额路径，禁用 `--agent`。
+
 ## 等待与收取结果
 
 默认 pane 保留 Lead 为 parent，同时传入 `--outlive-parent --no-notify` 及 `herdr.space`、`herdr.tab` 标签。新 Worker 启动后，当前 Tab 的窗格会自动排成平衡网格，键盘焦点保持原位。Lead 重连后先核实终端、任务与轮次，再继续。
@@ -36,6 +44,8 @@ git diff --no-ext-diff --cached
 ```
 
 审查员在终端输出 **通过 / 需返修 / 需决定**，附文件行号、影响和依据。Lead 用 wait + read 收取结论，将可修缺陷用 `herdr_send_worker` 发给原写入 Worker，复测后复审新差异。交付时简报改动、证据和遗留项。只有需要用户选择的设计分歧、不可恢复的阻塞或超出授权的外部影响才中断流程。
+
+已授权的 Git commit 或 PR 一律禁止附带 `Co-Authored-By` 或任何 AI 署名。
 
 ## MCP 不可用时
 
