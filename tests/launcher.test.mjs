@@ -1,9 +1,15 @@
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
-import { copyFileSync, cpSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { spawn, spawnSync } from "node:child_process";
+import { randomUUID } from "node:crypto";
+import { once } from "node:events";
+import {
+  copyFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync,
+  rmdirSync, utimesSync, writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { expandHome, interpolate, loadAgentsConfig } from "../src/config.mjs";
 import {
@@ -50,6 +56,7 @@ function cliFixture(t) {
   const cwd = join(root, "target with spaces");
   mkdirSync(cwd);
   const env = { ...process.env, HOME: homeDir, USERPROFILE: homeDir, TEST_SECRET: "never-print-me" };
+  delete env.HC_TERMINAL_ID;
   const run = (...args) => spawnSync(
     process.execPath,
     [join(fixture, "bin", "herdr-lead.mjs"), ...args],
@@ -145,6 +152,22 @@ test("builds agent argv and sets Lead environment with literal target and worksp
   assert.throws(() => resolveFor("agy"), /does not accept --agent/);
 });
 
+test("Lead exports the last effective explicit model and ignores inherited or literal model flags", () => {
+  const config = loadAgentsConfig({ repoRoot, userConfigPath: null });
+  const env = { HERDR_LEAD_MODEL: "outer-lead" };
+  const resolve = (agentKey, extraArgs) => resolveLaunchSpec({
+    config, agentKey, extraArgs, env, herdrLeadBin: "herdr-lead",
+  });
+  config.agents.codex.model = "configured";
+  assert.equal(resolve("codex", []).env.HERDR_LEAD_MODEL, "configured");
+  assert.equal(resolve("codex", ["--model", "long", "-m", "short", "--model=final", "--", "--model=prompt"])
+    .env.HERDR_LEAD_MODEL, "final");
+  assert.equal(resolve("codex", ["--model=long", "-m", "short"]).env.HERDR_LEAD_MODEL, "short");
+  assert.equal(resolve("codex", ["--model", "selected", "--add-dir", "--model=path"]).env.HERDR_LEAD_MODEL, "selected");
+  assert.equal(resolve("agy", ["--model", "agy-model"]).env.HERDR_LEAD_MODEL, "agy-model");
+  assert.equal(resolve("hermes", ["--", "--model=prompt"]).env.HERDR_LEAD_MODEL, undefined);
+});
+
 test("launch status includes subprocess exit code, signal, and spawn failure", async (t) => {
   const { homeDir, root } = temporaryHome(t);
   const base = { cmd: process.execPath, cwd: root, env: { HOME: homeDir, USERPROFILE: homeDir } };
@@ -159,6 +182,449 @@ test("launch status includes subprocess exit code, signal, and spawn failure", a
   await assert.rejects(launchLead({ ...base, cmd: join(root, "missing-command"), args: [] }), {
     message: /Cannot launch .*missing-command/,
   });
+});
+
+function leadLabelFixture(t, hcName = "hc") {
+  const { homeDir, root, configDir } = temporaryHome(t);
+  const log = join(root, "events.jsonl");
+  const hc = join(root, hcName);
+  const script = join(root, "fake-hc.cjs");
+  const child = join(root, "fake-lead.cjs");
+  const state = join(root, "labels.json");
+  writeFileSync(log, "");
+  writeFileSync(state, "{}");
+  writeFileSync(hc, '#!/bin/sh\nexec "$LABEL_NODE" "$LABEL_SCRIPT" "$@"\n', { mode: 0o755 });
+  writeFileSync(script, String.raw`
+const { appendFileSync, existsSync, readFileSync, writeFileSync } = require("node:fs");
+const { LABEL_LOG, LABEL_STATE, HC_TEST_BEHAVIOR, HC_TEST_GET, HC_TEST_SIGNAL_PHASE, HC_TEST_SIGNAL } = process.env;
+const record = (entry) => appendFileSync(LABEL_LOG, JSON.stringify(entry) + "\n");
+function signalLauncher(finish) {
+  process.kill(process.ppid, HC_TEST_SIGNAL);
+  setTimeout(finish, 125);
+}
+const args = process.argv.slice(2);
+record(args);
+if (process.env.HC_TEST_TRACE_AGENT && args[0] === "get") {
+  record(["lookup", process.env.HERDR_LEAD_AGENT]);
+}
+const labels = JSON.parse(readFileSync(LABEL_STATE));
+if (args[0] === "get") {
+  const reads = readFileSync(LABEL_LOG, "utf8").trim().split("\n")
+    .map(JSON.parse).filter((entry) => entry[0] === "get").length;
+  if ((HC_TEST_GET === "fail-initial" && reads === 1) ||
+      (HC_TEST_GET === "fail-once" && reads === 2) || (HC_TEST_GET === "fail-after-set" && reads > 1)) {
+    process.exitCode = 27;
+  } else if (HC_TEST_GET === "invalid-initial" && reads === 1) {
+    console.log("not JSON");
+  } else if (HC_TEST_GET === "missing-initial" && reads === 1) {
+    console.log(JSON.stringify({ address: args[1] }));
+  } else if (HC_TEST_SIGNAL_PHASE === "lookup" && reads === 1) {
+    signalLauncher(() => console.log(JSON.stringify({ labels })));
+  } else console.log(JSON.stringify({ labels }));
+} else if (HC_TEST_BEHAVIOR === "fail") {
+  process.exitCode = 19;
+} else {
+  for (const value of args.slice(2)) {
+    const separator = value.indexOf("=");
+    const key = value.slice(0, separator);
+    if (value.slice(separator + 1)) labels[key] = value.slice(separator + 1);
+    else delete labels[key];
+  }
+  const commit = () => writeFileSync(LABEL_STATE, JSON.stringify(labels));
+  if (process.env.HC_TEST_CLEAR_GATE && args.includes("herdr.role=")) {
+    record(["clear waiting"]);
+    const timer = setInterval(() => {
+      if (!existsSync(process.env.HC_TEST_CLEAR_GATE)) return;
+      clearInterval(timer);
+      commit();
+      record(["clear committed"]);
+    }, 10);
+  } else if (HC_TEST_SIGNAL_PHASE === "cleanup" && args.includes("herdr.role=")) {
+    signalLauncher(commit);
+  } else {
+    commit();
+    if (HC_TEST_SIGNAL_PHASE === "set" && args.includes("herdr.role=lead")) {
+      signalLauncher(() => record(["set finished"]));
+    }
+  }
+}
+if (args[0] === "label" && HC_TEST_BEHAVIOR === "hang") {
+  process.on("SIGTERM", () => {});
+  setTimeout(() => record(["hc exceeded its deadline"]), 4500);
+}
+`);
+  const cmd = join(root, "Codex.CMD");
+  writeFileSync(cmd, '#!/bin/sh\nexec "$LABEL_NODE" "$LABEL_CHILD" "$@"\n', { mode: 0o755 });
+  writeFileSync(child, String.raw`
+const { appendFileSync, existsSync, writeFileSync } = require("node:fs");
+const { HERDR_LEAD_MODEL, LABEL_LOG, LABEL_STATE, HC_TEST_CHILD_LABELS, HC_TEST_CHILD_STATUS } = process.env;
+const event = HERDR_LEAD_MODEL ? ["child", HERDR_LEAD_MODEL] : ["child"];
+appendFileSync(LABEL_LOG, JSON.stringify(event) + "\n");
+if (process.env.HC_TEST_SIGNAL_PHASE === "child") {
+  const signal = process.env.HC_TEST_SIGNAL;
+  process.on(signal, () => {
+    appendFileSync(LABEL_LOG, JSON.stringify(["forwarded", signal]) + "\n");
+    process.exit(31);
+  });
+  process.kill(process.ppid, signal);
+  setTimeout(() => process.exit(91), 1000);
+}
+if (HC_TEST_CHILD_LABELS) writeFileSync(LABEL_STATE, HC_TEST_CHILD_LABELS);
+if (process.env.HC_TEST_CHILD_GATE) {
+  const deadline = setTimeout(() => process.exit(98), 5000);
+  const timer = setInterval(() => {
+    if (!existsSync(process.env.HC_TEST_CHILD_GATE)) return;
+    clearTimeout(deadline);
+    clearInterval(timer);
+  }, 10);
+}
+if (HC_TEST_CHILD_STATUS === "signal") process.kill(process.pid, "SIGTERM");
+else if (HC_TEST_CHILD_STATUS) process.exitCode = Number(HC_TEST_CHILD_STATUS);
+`);
+  const target = join(root, "target with spaces = literal");
+  const spec = {
+    cmd, args: [], cwd: root,
+    env: {
+      HOME: homeDir, PATH: root, LABEL_LOG: log, LABEL_STATE: state,
+      LABEL_NODE: process.execPath, LABEL_SCRIPT: script, LABEL_CHILD: child,
+      HC_TERMINAL_ID: "terminal-17", HERDR_LEAD_AGENT: "lead-custom", HERDR_TARGET_DIR: target,
+    },
+  };
+  return {
+    spec, hc, state, lockDir: join(configDir, ".terminal-locks"),
+    launch: (launchSpec = spec, options) => launchLead(launchSpec, { ...options, homeDir }),
+    labels: () => JSON.parse(readFileSync(state)),
+    events: () => readFileSync(log, "utf8").split("\n").slice(0, -1).map(JSON.parse),
+    get: ["get", "terminal-17", "--json"],
+    set: (session, model = "") => ["label", "terminal-17", "herdr.role=lead", "herdr.lead_agent=lead-custom",
+      "herdr.lead_cli=codex", "herdr.lead_target=" + target, "herdr.lead_model=" + model, "herdr.lead_session=" + session],
+    clear: ["label", "terminal-17", "herdr.role=", "herdr.lead_agent=", "herdr.lead_cli=", "herdr.lead_target=",
+      "herdr.lead_model=", "herdr.lead_session="],
+  };
+}
+
+function leadSession(event) {
+  const session = event?.find((arg) => arg.startsWith("herdr.lead_session="))?.slice("herdr.lead_session=".length);
+  assert.equal(session?.split(":")[0], String(process.pid));
+  assert.match(session, /^\d+:[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
+  return session;
+}
+
+test("Lead labels its terminal before launch and clears the labels after exit", {
+  skip: process.platform === "win32",
+}, async (t) => {
+  const f = leadLabelFixture(t);
+  assert.deepEqual(await f.launch(), { code: 0, signal: null });
+  const events = f.events();
+  assert.deepEqual(events, [f.get, f.set(leadSession(events[1])), ["child"], f.get, f.clear]);
+  assert.deepEqual(f.labels(), {});
+  assert.deepEqual(readdirSync(f.lockDir), []);
+});
+
+test("Lead skips terminal labels without a nonempty string terminal ID", {
+  skip: process.platform === "win32",
+}, async (t) => {
+  const f = leadLabelFixture(t);
+  for (const id of [undefined, "", 17]) {
+    assert.deepEqual(await f.launch({
+      ...f.spec, env: { ...f.spec.env, HC_TERMINAL_ID: id },
+    }), { code: 0, signal: null });
+  }
+  assert.deepEqual(f.events(), [["child"], ["child"], ["child"]]);
+});
+
+test("Lead clears terminal labels after a signal and after a launch error", {
+  skip: process.platform === "win32",
+}, async (t) => {
+  const f = leadLabelFixture(t, "custom-hc");
+  const options = { hcCmd: f.hc };
+  assert.deepEqual(await f.launch({
+    ...f.spec, env: { ...f.spec.env, HC_TEST_CHILD_STATUS: "signal" },
+  }, options), {
+    code: null, signal: "SIGTERM",
+  });
+  await assert.rejects(f.launch({ ...f.spec, cwd: join(f.spec.cwd, "missing") }, options), /Cannot launch/);
+  const events = f.events();
+  const first = leadSession(events[1]);
+  const second = leadSession(events[6]);
+  assert.notEqual(first, second);
+  assert.deepEqual(events, [f.get, f.set(first), ["child"], f.get, f.clear, f.get, f.set(second), f.get, f.clear]);
+});
+
+test("Lead keeps the child exit status when hc fails or is missing", {
+  skip: process.platform === "win32",
+}, async (t) => {
+  const f = leadLabelFixture(t, "failing-hc");
+  const spec = {
+    ...f.spec, env: { ...f.spec.env, HC_TEST_BEHAVIOR: "fail", HC_TEST_CHILD_STATUS: "23" },
+  };
+  assert.deepEqual(await f.launch(spec, { hcCmd: f.hc }), { code: 23, signal: null });
+  assert.deepEqual(await f.launch(spec), { code: 23, signal: null });
+  const events = f.events();
+  assert.deepEqual(events, [f.get, f.set(leadSession(events[1])), ["child"], f.get, ["child"]]);
+});
+
+test("Lead bounds both terminal label attempts when hc hangs", {
+  skip: process.platform === "win32", timeout: 12000,
+}, async (t) => {
+  const f = leadLabelFixture(t);
+  assert.deepEqual(await f.launch({
+    ...f.spec, env: { ...f.spec.env, HC_TEST_BEHAVIOR: "hang" },
+  }), { code: 0, signal: null });
+  const events = f.events();
+  assert.deepEqual(events, [f.get, f.set(leadSession(events[1])), ["child"], f.get, f.clear]);
+  assert.deepEqual(f.labels(), {});
+});
+
+test("Lead publishes the explicit model and restores an outer Lead session", {
+  skip: process.platform === "win32",
+}, async (t) => {
+  const f = leadLabelFixture(t);
+  const outer = {
+    "herdr.role": "lead", "herdr.lead_agent": "outer-agent", "herdr.lead_cli": "claude",
+    "herdr.lead_target": "/outer project", "herdr.lead_model": "outer-model",
+    "herdr.lead_session": process.pid + ":outer-session", "herdr.space": "space-1",
+  };
+  writeFileSync(f.state, JSON.stringify(outer));
+  assert.deepEqual(await f.launch({ ...f.spec, args: ["-m", "first", "--model=inner-model"] }), {
+    code: 0, signal: null,
+  });
+  const restore = Object.entries(outer).filter(([key]) => key !== "herdr.space").map(([key, value]) => key + "=" + value);
+  const events = f.events();
+  assert.deepEqual(events, [f.get, f.set(leadSession(events[1]), "inner-model"), ["child", "inner-model"],
+    f.get, ["label", "terminal-17", ...restore]]);
+  assert.deepEqual(f.labels(), outer);
+});
+
+test("Lead clears an outer snapshot whose session PID is dead or invalid", {
+  skip: process.platform === "win32",
+}, async (t) => {
+  const inactive = spawnSync(process.execPath, ["-e", ""], { timeout: 5000 });
+  assert.equal(inactive.status, 0, inactive.stderr?.toString());
+  assert.throws(() => process.kill(inactive.pid, 0), { code: "ESRCH" });
+  for (const [name, session] of [
+    ["exited", inactive.pid + ":outer-session"], ["legacy", "outer-session"], ["invalid PID", "0:outer-session"],
+  ]) {
+    await t.test(name, async (subtest) => {
+      const f = leadLabelFixture(subtest);
+      writeFileSync(f.state, JSON.stringify({
+        "herdr.role": "lead", "herdr.lead_session": session,
+        "herdr.lead_agent": "outer-agent", "herdr.space": "space-1",
+      }));
+      assert.deepEqual(await f.launch(), { code: 0, signal: null });
+      assert.deepEqual(f.labels(), { "herdr.space": "space-1" });
+      const events = f.events();
+      assert.deepEqual(events, [f.get, f.set(leadSession(events[1])), ["child"], f.get, f.clear]);
+    });
+  }
+});
+
+test("Lead leaves terminal labels alone after another session takes ownership", {
+  skip: process.platform === "win32",
+}, async (t) => {
+  const f = leadLabelFixture(t);
+  const newer = { "herdr.role": "lead", "herdr.lead_session": "newer", "herdr.lead_target": "/other" };
+  const env = { ...f.spec.env, HC_TEST_CHILD_LABELS: JSON.stringify(newer) };
+  assert.deepEqual(await f.launch({ ...f.spec, env }), { code: 0, signal: null });
+  const events = f.events();
+  assert.deepEqual(events, [f.get, f.set(leadSession(events[1])), ["child"], f.get]);
+  assert.deepEqual(f.labels(), newer);
+});
+
+async function untilLeadEvent(f, match, timeout = 2500) {
+  const deadline = performance.now() + timeout;
+  do {
+    if (f.events().some(match)) return true;
+    await delay(15);
+  } while (performance.now() < deadline);
+  return false;
+}
+
+function launchLeadProcess(t, spec, timeout = 10000) {
+  const launcher = new URL("../src/launcher.mjs", import.meta.url).href;
+  const script = `
+import { appendFileSync } from "node:fs";
+import { launchLead } from ${JSON.stringify(launcher)};
+const spec = JSON.parse(process.argv[1]);
+appendFileSync(spec.env.LABEL_LOG, JSON.stringify(["launcher", spec.env.HERDR_LEAD_AGENT]) + "\\n");
+const { code, signal } = await launchLead(spec);
+if (signal) process.kill(process.pid, signal);
+else process.exitCode = code;
+`;
+  const child = spawn(process.execPath, ["--input-type=module", "-e", script, JSON.stringify(spec)], {
+    cwd: spec.cwd, env: spec.env, stdio: "ignore", timeout,
+  });
+  const exited = once(child, "exit");
+  t.after(async () => {
+    if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+    await exited;
+  });
+  return { pid: child.pid, exited };
+}
+
+async function assertLeadLabelSerialization(t, separateTmpDirs = false) {
+  const f = leadLabelFixture(t);
+  const clearGate = join(f.spec.cwd, "finish-old-cleanup");
+  const childGate = join(f.spec.cwd, "finish-new-child");
+  const env = { ...f.spec.env, TMPDIR: f.spec.cwd, HC_TEST_TRACE_AGENT: "1" };
+  const newerTmpDir = separateTmpDirs ? mkdtempSync(join(f.spec.cwd, "new-tmp-")) : env.TMPDIR;
+  const previous = launchLeadProcess(t, {
+    ...f.spec, env: { ...env, HERDR_LEAD_AGENT: "previous", HC_TEST_CLEAR_GATE: clearGate },
+  });
+  assert.ok(await untilLeadEvent(f, ([event]) => event === "clear waiting"));
+
+  const newer = launchLeadProcess(t, {
+    ...f.spec,
+    env: {
+      ...env, TMPDIR: newerTmpDir, HERDR_LEAD_AGENT: "newer",
+      HERDR_LEAD_MODEL: "new-model", HC_TEST_CHILD_GATE: childGate,
+    },
+  });
+  assert.ok(await untilLeadEvent(f, ([event, agent]) => event === "launcher" && agent === "newer"));
+  const overtook = await untilLeadEvent(f, ([event, agent]) => event === "lookup" && agent === "newer", 650);
+  if (overtook) await untilLeadEvent(f, ([event, model]) => event === "child" && model === "new-model");
+  writeFileSync(clearGate, "");
+  assert.deepEqual(await previous.exited, [0, null]);
+  assert.ok(await untilLeadEvent(f, ([event, model]) => event === "child" && model === "new-model"));
+  assert.equal(overtook, false, "the new process read labels before the earlier cleanup committed");
+  const events = f.events();
+  assert.ok(events.findIndex(([event]) => event === "clear committed") <
+    events.findIndex(([event, agent]) => event === "lookup" && agent === "newer"));
+  assert.match(f.labels()["herdr.lead_session"], new RegExp("^" + newer.pid + ":"));
+  assert.equal(f.labels()["herdr.lead_agent"], "newer");
+
+  writeFileSync(childGate, "");
+  assert.deepEqual(await newer.exited, [0, null]);
+  assert.deepEqual(f.labels(), {});
+}
+
+test("Lead serializes cleanup and a new claim by another process on the same terminal", {
+  skip: process.platform === "win32", timeout: 12000,
+}, (t) => assertLeadLabelSerialization(t));
+
+test("Lead serializes terminal label writes across different TMPDIR values", {
+  skip: process.platform === "win32", timeout: 12000,
+}, (t) => assertLeadLabelSerialization(t, true));
+
+test("Lead bounds label lock contention and recovers an expired dead owner", {
+  skip: process.platform === "win32", timeout: 12000,
+}, async (t) => {
+  const f = leadLabelFixture(t);
+  const { lockDir: root } = f;
+  const env = f.spec.env;
+  const clearGate = join(f.spec.cwd, "finish-initial-cleanup");
+  const initial = launchLeadProcess(t, { ...f.spec, env: { ...env, HC_TEST_CLEAR_GATE: clearGate } });
+  assert.ok(await untilLeadEvent(f, ([event]) => event === "clear waiting"));
+  const [name] = readdirSync(root);
+  const lock = join(root, name);
+  writeFileSync(clearGate, "");
+  assert.deepEqual(await initial.exited, [0, null]);
+  assert.deepEqual(readdirSync(root), []);
+
+  const expired = new Date(Date.now() - 60_000);
+  const owner = join(lock, process.pid + "-" + randomUUID());
+  mkdirSync(owner, { recursive: true });
+  utimesSync(owner, expired, expired);
+  const before = f.events().length;
+  const blocked = launchLeadProcess(t, { ...f.spec, env }, 4000);
+  assert.deepEqual(await blocked.exited, [0, null]);
+  assert.deepEqual(f.events().slice(before), [["launcher", "lead-custom"], ["child"]]);
+  assert.ok(existsSync(owner));
+  rmdirSync(owner);
+
+  assert.throws(() => process.kill(initial.pid, 0), { code: "ESRCH" });
+  const abandoned = join(lock, initial.pid + "-" + randomUUID());
+  mkdirSync(abandoned);
+  utimesSync(abandoned, expired, expired);
+  const recovered = launchLeadProcess(t, { ...f.spec, env });
+  assert.deepEqual(await recovered.exited, [0, null]);
+  const labels = f.events().slice(before + 2);
+  assert.deepEqual(labels[1], f.get);
+  assert.deepEqual(labels.at(-1), f.clear);
+  assert.deepEqual(readdirSync(root), []);
+});
+
+test("Lead launches without writing labels when its lock directory is unavailable", {
+  skip: process.platform === "win32",
+}, async (t) => {
+  const f = leadLabelFixture(t);
+  const outer = { "herdr.role": "lead", "herdr.lead_session": process.pid + ":outer" };
+  writeFileSync(f.state, JSON.stringify(outer));
+  writeFileSync(f.lockDir, "");
+  const lead = launchLeadProcess(t, f.spec);
+  assert.deepEqual(await lead.exited, [0, null]);
+  assert.deepEqual(f.events(), [["launcher", "lead-custom"], ["child"]]);
+  assert.deepEqual(f.labels(), outer);
+});
+
+test("Lead skips all label writes if the initial terminal labels are unreadable", {
+  skip: process.platform === "win32",
+}, async (t) => {
+  for (const mode of ["fail-initial", "invalid-initial", "missing-initial"]) {
+    await t.test(mode, async (subtest) => {
+      const f = leadLabelFixture(subtest);
+      const outer = {
+        "herdr.role": "lead", "herdr.lead_session": process.pid + ":outer",
+        "herdr.lead_model": "outer-model", "herdr.space": "space-1",
+      };
+      writeFileSync(f.state, JSON.stringify(outer));
+      const env = { ...f.spec.env, HC_TEST_GET: mode };
+      assert.deepEqual(await f.launch({ ...f.spec, env }), { code: 0, signal: null });
+      assert.deepEqual(f.events(), [f.get, ["child"]]);
+      assert.deepEqual(f.labels(), outer);
+    });
+  }
+});
+
+test("Lead retries failed ownership reads and preserves labels if ownership is still unknown", {
+  skip: process.platform === "win32",
+}, async (t) => {
+  for (const mode of ["fail-once", "fail-after-set"]) {
+    await t.test(mode, async (subtest) => {
+      const f = leadLabelFixture(subtest);
+      const env = { ...f.spec.env, HC_TEST_GET: mode };
+      assert.deepEqual(await f.launch({ ...f.spec, env }), { code: 0, signal: null });
+      const events = f.events();
+      const session = leadSession(events[1]);
+      const restored = mode === "fail-once";
+      assert.deepEqual(events, [f.get, f.set(session), ["child"], f.get, f.get, ...(restored ? [f.clear] : [])]);
+      assert.equal(f.labels()["herdr.lead_session"], restored ? undefined : session);
+    });
+  }
+});
+
+test("Lead handles signals during terminal lookup, setting, child execution and cleanup", {
+  skip: process.platform === "win32",
+}, async (t) => {
+  const phases = { lookup: "SIGHUP", set: "SIGTERM", child: "SIGTERM", cleanup: "SIGINT" };
+  for (const [phase, signal] of Object.entries(phases)) {
+    await t.test(phase, (subtest) => {
+      const f = leadLabelFixture(subtest);
+      const { fixture, cwd, configDir, homeDir } = cliFixture(subtest);
+      mkdirSync(join(fixture, "workspace"));
+      writeFileSync(join(configDir, "agents.json"), JSON.stringify({ agents: { agy: { cmd: f.spec.cmd } } }));
+      const env = {
+        ...f.spec.env, HOME: homeDir, USERPROFILE: homeDir, HC_TEST_SIGNAL_PHASE: phase, HC_TEST_SIGNAL: signal,
+      };
+      const result = spawnSync(process.execPath, [join(fixture, "bin", "herdr-lead.mjs"), "agy"], {
+        cwd, env, encoding: "utf8", timeout: 10000,
+      });
+      assert.ifError(result.error);
+      const events = f.events();
+      if (phase === "child") {
+        assert.equal(result.status, 31, result.stderr);
+        assert.deepEqual(events.find((event) => event[0] === "forwarded"), ["forwarded", signal]);
+      } else {
+        assert.equal(result.signal, signal, result.stderr);
+      }
+      assert.deepEqual(f.labels(), {});
+      const shouldSpawn = phase === "child" || phase === "cleanup";
+      assert.equal(events.some(([event]) => event === "child"), shouldSpawn);
+      if (phase === "lookup") assert.deepEqual(events, [f.get]);
+      else assert.deepEqual(events.at(-1), f.clear);
+      if (phase === "set") assert.ok(events.some(([event]) => event === "set finished"));
+    });
+  }
 });
 
 test("CLI dry-run falls back to bundled workspace and hides inherited environment", (t) => {

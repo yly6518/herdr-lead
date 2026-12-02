@@ -29,6 +29,8 @@ flowchart LR
 
 启动器先将调用目录（或 `--target`）保存到 `HERDR_TARGET_DIR`，再切换到 `~/.config/herdr-lead/workspace`，设置 `HERDR_ROLE=lead`、`HERDR_LEAD_WORKSPACE` 和 `HERDR_LEAD_AGENT`。Worker 直接从业务目录启动，通常只加载业务侧项目规则。同一系统账号的文件权限、用户级 skills 和 hc 控制权仍然共享。
 
+在提供 `HC_TERMINAL_ID` 的 Herdr 终端里，启动器会在 Lead 启动前设置 `herdr.role=lead`、`herdr.lead_agent`、`herdr.lead_cli`、`herdr.lead_target` 和唯一的 `herdr.lead_session`。最后一个生效的显式模型来自 Agent 配置或 CLI 参数，同时写入 `HERDR_LEAD_MODEL` 和 `herdr.lead_model`。退出或启动报错时，启动器会核对会话标签，再恢复外层 Lead 的标签或清除本次标签。若重试后仍无法读取会话归属，启动器会保留当时的标签。
+
 Codex Lead 默认以 `--no-daemon -s workspace-write` 在 Lead 工作区启动。启动器默认只将 Lead 工作区作为项目可写根，交接笔记写入该工作区的 `notes/`。`$HERDR_TARGET_DIR` 只传递业务目录路径，业务目录位于沙箱可写根之外时保持只读。Codex 的 `--add-dir` 用于显式增加可写根。agy 和 Claude Code 的默认配置通过 `--add-dir` 接入业务目录，访问范围由各自的 CLI 决定。
 
 用 `herdr-lead codex -- -s read-only` 可以把本次 Lead 会话改为只读。用 `herdr-lead codex -- resume` 恢复会话时，沙箱权限由 Codex 处理，启动器继续传入 Lead MCP 配置。使用内置 `codex` 入口时，若本机 `~/.config/herdr-lead/agents.json` 仍使用旧版出厂参数 `["--no-daemon", "--add-dir", "{target_dir}"]`，启动器会在运行时将这组参数映射为 `["--no-daemon"]`。
@@ -46,6 +48,8 @@ cd herdr-lead
 ./bin/herdr-lead.mjs install --dry-run
 ./bin/herdr-lead.mjs install
 ```
+
+`herdr-lead install` 默认将内置 `mods/` 同步到 `~/.config/herdr-app/mods/`，跳过 `RECIPE.md`、`preview.png` 和 `.DS_Store`。`~/.config/herdr-lead/installed-mods.json` 按解析后的实际部署路径记录 SHA-256。切换 `HERDR_APP_HOME` 后，各部署目录独立更新和卸载。旧版平铺清单仅用于默认部署目录。升级会更新或清理内容未改动的受管文件，移除整个内置 `mods/` 目录时同样清理。使用 `--force` 可覆盖同名文件，使用 `--dry-run` 可预览改动。
 
 在 Herdr Desktop 打开**业务项目**对应的 Space，点击 **＋**，选择已注册的 Lead 入口。安装器负责更新 `~/.config/herdr-app/programs.json`。若从终端启动，可先预览相同目标，再在真正的项目路径下启动：
 
@@ -221,6 +225,8 @@ herdr-lead spawn --tier default --model gpt-6.2-astra --effort medium --task '�
 herdr-lead uninstall --dry-run
 herdr-lead uninstall
 ```
+
+卸载会删除当前部署中仍与安装记录一致的 Mod 文件和因此变空的 Mod 子目录，并保留用户新增或修改的文件。同一配置目录的安装和卸载共用一把锁，遇到其他安装或卸载正在运行时，等该命令完成后重试。
 
 安装前或命令尚未加入 PATH 时，可以从克隆目录运行 `./bin/herdr-lead.mjs`，参数完全相同。
 

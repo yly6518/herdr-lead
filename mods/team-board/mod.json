@@ -1,0 +1,19 @@
+{
+  "place": "none",
+  "size": 300,
+  "title": "Team State",
+  "palette": [
+    {
+      "title": "Toggle Team State Sidebar",
+      "command": "layout.toggle",
+      "args": { "id": "team-sidebar" },
+      "words": "team duty state lead worker avatar"
+    },
+    {
+      "title": "Open Team State Overlay",
+      "command": "mod.open",
+      "args": { "name": "team-board" },
+      "words": "team duty state lead worker avatar"
+    }
+  ]
+}

@@ -39,3 +39,6 @@ coverage/
 *.tgz
 *.tar.gz
 *.zip
+
+# Local original artwork and character reference sheets
+mods/*/assets/

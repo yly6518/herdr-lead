@@ -1,8 +1,12 @@
-import { spawn } from "node:child_process";
-import { accessSync, constants, statSync } from "node:fs";
+import { execFile, spawn } from "node:child_process";
+import { createHash, randomUUID } from "node:crypto";
+import {
+  accessSync, constants, lstatSync, mkdirSync, mkdtempSync, readdirSync, renameSync, rmdirSync, statSync,
+} from "node:fs";
 import { homedir } from "node:os";
 import { basename, delimiter, extname, isAbsolute, join, resolve } from "node:path";
-import { expandHome, interpolate, validateModelEffort } from "./config.mjs";
+import { setTimeout as delay } from "node:timers/promises";
+import { expandHome, interpolate, isRecord, validateModelEffort } from "./config.mjs";
 
 export function findExecutable(cmd, pathEnv = process.env.PATH ?? "") {
   if (!cmd) return undefined;
@@ -37,7 +41,7 @@ export function resolveHerdrLeadBin({ herdrLeadBin, env = process.env, homeDir =
 }
 
 export function cliName(cmd) {
-  return basename(cmd).toLowerCase().replace(/\.exe$/, "");
+  return basename(cmd).toLowerCase().replace(/\.(exe|cmd)$/, "");
 }
 
 export function assertNoAgyAgentFlag(args) {
@@ -487,6 +491,22 @@ function buildCodexLeadArgs(configuredArgs, extraArgs, binOptions) {
   return args;
 }
 
+export function explicitModel(cmd, args = []) {
+  const cli = cliName(cmd);
+  const cliOptions = cli === "codex" ? CODEX_OPTIONS_WITH_VALUE :
+    cli === "agy" ? AGY_OPTIONS_WITH_VALUE : WORKER_MODE_DEFAULTS.get(cli)?.optionsWithValue ?? [];
+  const takesValue = new Set([...cliOptions, "-m", "--model"]);
+  const tokens = cli === "agy" ? args.map((arg) => arg === "-m" ? arg : normalizeAgyOption(arg)) : args;
+  let model;
+  for (const index of findOptionIndices(tokens, takesValue)) {
+    const token = tokens[index];
+    if (token !== "-m" && token !== "--model" && !token.startsWith("--model=")) continue;
+    const { name, value } = readOption(args, index, token);
+    if (value?.trim() && (name !== token || !isOption(value))) model = value;
+  }
+  return model;
+}
+
 export function resolveLaunchSpec({
   config,
   agentKey,
@@ -520,6 +540,9 @@ export function resolveLaunchSpec({
     ? buildCodexLeadArgs(configuredArgs, extraArgs, { herdrLeadBin, env: launchEnv, homeDir })
     : [...configuredArgs, ...extraArgs];
   if (agentKey === "agy" || cli === "agy") assertNoAgyAgentFlag(args);
+  const model = explicitModel(agent.cmd, args) ?? agent.model;
+  if (model) launchEnv.HERDR_LEAD_MODEL = model;
+  else delete launchEnv.HERDR_LEAD_MODEL;
 
   return {
     cmd: agent.cmd,
@@ -535,31 +558,241 @@ export function resolveLaunchSpec({
   };
 }
 
-export function spawnWithSignals(cmd, args, options) {
+const SESSION_SIGNALS = ["SIGINT", "SIGTERM", "SIGHUP"];
+
+function watchSessionSignals() {
+  let child;
+  let pending;
+  function handle(signal) {
+    if (!child?.kill(signal)) pending ??= signal;
+  }
+  for (const signal of SESSION_SIGNALS) process.on(signal, handle);
+  return {
+    get pending() { return pending; },
+    track: (running) => { child = running; },
+    close: () => {
+      for (const signal of SESSION_SIGNALS) process.off(signal, handle);
+    },
+  };
+}
+
+function spawnSession(cmd, args, { signals, ...options }) {
   return new Promise((resolve, reject) => {
     const child = spawn(cmd, args, { ...options, stdio: "inherit" });
-    const forwarding = new Map();
-    for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"]) {
-      const forward = () => child.kill(signal);
-      forwarding.set(signal, forward);
-      process.on(signal, forward);
-    }
-
-    function stopForwarding() {
-      for (const [signal, forward] of forwarding) process.off(signal, forward);
-    }
-
+    signals.track(child);
     child.once("error", (error) => {
-      stopForwarding();
+      signals.track(undefined);
       reject(new Error("Cannot launch " + cmd + ": " + error.message, { cause: error }));
     });
     child.once("exit", (code, signal) => {
-      stopForwarding();
+      signals.track(undefined);
       resolve({ code, signal });
     });
   });
 }
 
-export function launchLead(spec) {
-  return spawnWithSignals(spec.cmd, spec.args, { cwd: spec.cwd, env: spec.env });
+export async function spawnWithSignals(cmd, args, options) {
+  const signals = watchSessionSignals();
+  try {
+    return await spawnSession(cmd, args, { ...options, signals });
+  } finally {
+    signals.close();
+  }
+}
+
+export const LEAD_TERMINAL_LABELS = Object.freeze({
+  role: "herdr.role",
+  agent: "herdr.lead_agent",
+  cli: "herdr.lead_cli",
+  target: "herdr.lead_target",
+  model: "herdr.lead_model",
+  session: "herdr.lead_session",
+});
+const LEAD_LABEL_TIMEOUT_MS = 3000;
+const LEAD_LABEL_LOCK_WAIT_MS = 1500;
+const LEAD_LABEL_LOCK_RETRY_MS = 30;
+const LEAD_LABEL_LOCK_STALE_MS = 2000;
+
+function removeEmptyLabelLock(path) {
+  try {
+    rmdirSync(path);
+  } catch (error) {
+    if (!["ENOENT", "ENOTEMPTY", "EEXIST"].includes(error.code)) throw error;
+  }
+}
+
+function removeLabelLock(path, owner) {
+  removeEmptyLabelLock(join(path, owner));
+  removeEmptyLabelLock(path);
+}
+
+function reapLabelLock(path) {
+  let owners;
+  try {
+    owners = readdirSync(path);
+  } catch (error) {
+    if (error.code === "ENOENT") return;
+    throw error;
+  }
+  if (owners.length === 0) return removeEmptyLabelLock(path);
+  if (owners.length !== 1) return;
+  const [owner] = owners;
+  const match = /^([1-9]\d*)-[a-f0-9-]{36}$/.exec(owner);
+  if (!match || isLivePid(Number(match[1]))) return;
+  const info = lstatSync(join(path, owner), { throwIfNoEntry: false });
+  if (info?.isDirectory() && Date.now() - info.mtimeMs >= LEAD_LABEL_LOCK_STALE_MS) {
+    removeLabelLock(path, owner);
+  }
+}
+
+async function acquireLabelLock({ id, homeDir }, cancelled) {
+  if (cancelled?.()) return;
+  const uid = process.getuid?.();
+  const directory = join(resolve(homeDir), ".config", "herdr-lead", ".terminal-locks");
+  mkdirSync(directory, { recursive: true, mode: 0o700 });
+  const info = lstatSync(directory);
+  if (!info.isDirectory() || (uid !== undefined && (info.uid !== uid || (info.mode & 0o022)))) return;
+
+  const path = join(directory, createHash("sha256").update(id).digest("hex"));
+  const owner = process.pid + "-" + randomUUID();
+  const staging = mkdtempSync(path + ".tmp-");
+  const deadline = performance.now() + LEAD_LABEL_LOCK_WAIT_MS;
+  const canWait = () => !cancelled?.() && performance.now() < deadline;
+  let acquired = false;
+  try {
+    mkdirSync(join(staging, owner));
+    while (canWait()) {
+      try {
+        // Publishing a populated directory cannot replace another owner's populated directory.
+        renameSync(staging, path);
+        acquired = true;
+        return () => removeLabelLock(path, owner);
+      } catch (error) {
+        if (!["EEXIST", "ENOTEMPTY"].includes(error.code) &&
+            !(error.code === "EPERM" && lstatSync(path, { throwIfNoEntry: false }))) throw error;
+      }
+      reapLabelLock(path);
+      if (!lstatSync(path, { throwIfNoEntry: false })) continue;
+      const remaining = deadline - performance.now();
+      if (remaining <= 0) return;
+      await delay(Math.min(remaining, LEAD_LABEL_LOCK_RETRY_MS));
+    }
+  } finally {
+    if (!acquired) removeLabelLock(staging, owner);
+  }
+}
+
+async function withLabelLock(terminal, operation, cancelled) {
+  const release = await acquireLabelLock(terminal, cancelled).catch(() => undefined);
+  if (!release) return;
+  try {
+    return await operation();
+  } finally {
+    try {
+      release();
+    } catch {
+      // The PID and expiry allow a later process to reclaim an abandoned lock.
+    }
+  }
+}
+
+function runLeadHc({ hcCmd, env, id }, command, args) {
+  return new Promise((resolve) => {
+    execFile(hcCmd, [command, id, ...args], {
+      env, timeout: LEAD_LABEL_TIMEOUT_MS, killSignal: "SIGKILL",
+    }, (error, stdout) => resolve(error ? undefined : stdout));
+  }).catch(() => {});
+}
+
+async function getLeadLabels(terminal) {
+  const output = await runLeadHc(terminal, "get", ["--json"]);
+  if (output === undefined) return undefined;
+  try {
+    const labels = JSON.parse(output)?.labels;
+    if (isRecord(labels)) return labels;
+  } catch {
+    // An unreadable terminal cannot confirm who owns its labels.
+  }
+}
+
+function setLeadLabels(terminal, labels) {
+  const args = Object.values(LEAD_TERMINAL_LABELS).map((key) => (
+    key + "=" + (typeof labels?.[key] === "string" ? labels[key] : "")
+  ));
+  return runLeadHc(terminal, "label", args);
+}
+
+function isLivePid(pid) {
+  if (pid < 1 || pid > 0x7fffffff) return false;
+  try {
+    return process.kill(pid, 0);
+  } catch (error) {
+    return error.code !== "ESRCH";
+  }
+}
+
+function isLiveLeadSession(session) {
+  const match = typeof session === "string" && /^([1-9]\d*):[^:]+$/.exec(session);
+  return !!match && isLivePid(Number(match[1]));
+}
+
+function restoreLeadLabels(terminal, session, previous) {
+  return withLabelLock(terminal, async () => {
+    const { role, session: sessionKey } = LEAD_TERMINAL_LABELS;
+    // Retry once when an unreadable response leaves the current owner unknown.
+    const current = await getLeadLabels(terminal) ?? await getLeadLabels(terminal);
+    if (current?.[sessionKey] !== session) return;
+    const liveOuter = previous[role] === "lead" && isLiveLeadSession(previous[sessionKey]);
+    await setLeadLabels(terminal, liveOuter ? previous : undefined);
+  });
+}
+
+function claimLeadLabels(terminal, { cmd, session }, signals) {
+  const { env } = terminal;
+  const keys = LEAD_TERMINAL_LABELS;
+  return withLabelLock(terminal, async () => {
+    if (signals.pending) return;
+    const previous = await getLeadLabels(terminal);
+    if (signals.pending || previous === undefined) return;
+    await setLeadLabels(terminal, {
+      [keys.role]: "lead",
+      [keys.agent]: env.HERDR_LEAD_AGENT,
+      [keys.cli]: cliName(cmd),
+      [keys.target]: env.HERDR_TARGET_DIR,
+      [keys.model]: env.HERDR_LEAD_MODEL,
+      [keys.session]: session,
+    });
+    return previous;
+  }, () => signals.pending);
+}
+
+async function launchLabeledLead({ cmd, args, cwd }, terminal, signals) {
+  const session = process.pid + ":" + randomUUID();
+  const previous = await claimLeadLabels(terminal, { cmd, session }, signals);
+  try {
+    if (!signals.pending) return await spawnSession(cmd, args, { cwd, env: terminal.env, signals });
+  } finally {
+    if (previous !== undefined) await restoreLeadLabels(terminal, session, previous);
+  }
+}
+
+export async function launchLead(spec, options = {}) {
+  const { cmd, args, cwd } = spec;
+  const model = explicitModel(cmd, args) ?? spec.env?.HERDR_LEAD_MODEL;
+  const env = model ? { ...(spec.env ?? process.env), HERDR_LEAD_MODEL: model } : spec.env;
+  const id = spec.env?.HC_TERMINAL_ID;
+  if (typeof id !== "string" || !id) {
+    return spawnWithSignals(cmd, args, { cwd, env });
+  }
+
+  const signals = watchSessionSignals();
+  const terminal = { id, hcCmd: options.hcCmd ?? "hc", env, homeDir: options.homeDir ?? homedir() };
+  try {
+    const result = await launchLabeledLead(spec, terminal, signals).catch((error) => {
+      if (!signals.pending) throw error;
+    });
+    return signals.pending ? { code: null, signal: signals.pending } : result;
+  } finally {
+    signals.close();
+  }
 }

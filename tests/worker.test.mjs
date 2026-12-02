@@ -177,12 +177,53 @@ test("four worker tiers translate to Codex flags with optional launch overrides"
     "--no-daemon", "-m", "other", "-c", 'model_reasoning_effort="low"',
     "-s", "workspace-write", "-a", "never", "-m", "last", "--", "Read this",
   ]);
-  assert.equal(override.labels["herdr.worker_model"], "other");
+  assert.equal(override.labels["herdr.worker_model"], "last");
   assert.equal(override.labels["herdr.worker_effort"], "low");
   const cleared = resolveWorkerSpawnSpec({ ...base, model: null, effort: null });
   assert.deepEqual(cleared.workerArgs, ["--no-daemon", "-s", "workspace-write", "-a", "never"]);
   assert.equal(Object.hasOwn(cleared.labels, "herdr.worker_model"), false);
   assert.equal(Object.hasOwn(cleared.labels, "herdr.worker_effort"), false);
+});
+
+test("Worker model labels follow CLI overrides and ignore model-looking option values and prompts", () => {
+  const cases = [
+    {
+      cmd: "codex", model: "default-model", args: ["--model", "tier-model"],
+      extraArgs: ["--model=forwarded", "-m", "last", "--", "--model=literal"], expected: "last",
+    },
+    {
+      cmd: "claude", args: ["-m", "tier-model"],
+      extraArgs: ["--append-system-prompt", "--", "--model", "claude-final", "--", "-m", "literal"],
+      expected: "claude-final",
+    },
+    {
+      cmd: "agy", model: "default-model", args: ["--model", "tier-model"],
+      extraArgs: ["--model=agy-final", "-p", "--model=print-input"], expected: "agy-final",
+    },
+    {
+      cmd: "agy", model: "default-model", args: ["-i", "--model=interactive-input"],
+      extraArgs: ["--", "--model=literal"], expected: "default-model",
+    },
+    {
+      cmd: "agy", model: "default-model", args: [], extraArgs: [], task: "--model=literal", expected: "default-model",
+    },
+    {
+      cmd: "opencode", args: ["-m", "tier-model"], extraArgs: ["--", "--model=literal"], expected: "tier-model",
+    },
+    { cmd: "opencode", args: [], extraArgs: ["--", "--model=literal"], expected: undefined },
+  ];
+  for (const { cmd, model, args, extraArgs, expected, task } of cases) {
+    const config = {
+      defaultTier: "default", defaultPlacement: "peek", tiers: { default: { cmd, model, args } },
+    };
+    const spec = resolveWorkerSpawnSpec({ config, spaceId: "sp", env: {}, extraArgs, task, hcBin: "fixture-hc" });
+    assert.equal(spec.labels["herdr.worker_model"], expected, cmd);
+    const hcLabels = spec.hcArgs.filter((arg, index) => (
+      index < spec.hcArgs.indexOf("--") && spec.hcArgs[index - 1] === "--label" &&
+      arg.startsWith("herdr.worker_model=")
+    ));
+    assert.deepEqual(hcLabels, expected === undefined ? [] : ["herdr.worker_model=" + expected], cmd);
+  }
 });
 
 test("worker placement sets the layout, parent policy, and target cwd", (t) => {

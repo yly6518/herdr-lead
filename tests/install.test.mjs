@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import fs, {
-  chmodSync, copyFileSync, cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync,
+  chmodSync, copyFileSync, cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync,
   readlinkSync, rmSync, symlinkSync, unlinkSync, writeFileSync,
 } from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
@@ -25,7 +26,7 @@ const eagerTools = Object.fromEntries([
 const agyServer = (command) => ({ command, args: ["mcp"], timeoutSeconds: 600, tools: eagerTools });
 
 function fixture(t) {
-  const root = mkdtempSync(join(tmpdir(), "herdr-lead-install-"));
+  const root = mkdtempSync(join(realpathSync.native(tmpdir()), "herdr-lead-install-"));
   t.after(() => rmSync(root, { recursive: true, force: true }));
 
   const repoRoot = join(root, "repo");
@@ -56,8 +57,12 @@ function fixture(t) {
     workspace: join(config, "workspace"),
     agents: join(config, "agents.json"),
     workers: join(config, "workers.json"),
+    lock: join(config, ".install.lock"),
     manifest: join(config, "installed-keys.json"),
     mcpManifest: join(config, "installed-mcp.json"),
+    modsManifest: join(config, "installed-mods.json"),
+    modsSource: join(repoRoot, "mods"),
+    modsDest: join(herdrAppHome, "mods"),
     agyMcp: join(homeDir, ".gemini", "config", "mcp_config.json"),
     workspaceMcp: join(config, "workspace", agyMcpFile),
     programs: join(herdrAppHome, "programs.json"),
@@ -110,6 +115,714 @@ test("dry-run plans the exact install actions without touching any files", (t) =
   assert.equal(existsSync(f.binDir), false);
   assert.equal(existsSync(join(f.homeDir, ".config")), false);
   assert.deepEqual(f.install({ agentsFilter: ["agy"] }), plan);
+});
+
+const sha256 = (contents) => createHash("sha256").update(contents).digest("hex");
+
+function assertModManifest(f, entries, deployment = f.modsDest) {
+  const roots = Object.keys(entries).length === 0 ? {} : { [realpathSync.native(deployment)]: entries };
+  assert.deepEqual(readJson(f.modsManifest), { version: 1, roots });
+}
+
+function writeBundledMod(f, name, contents) {
+  const source = join(f.modsSource, name);
+  mkdirSync(dirname(source), { recursive: true });
+  writeFileSync(source, contents);
+}
+
+test("a different Desktop deployment cannot uninstall Mod files owned by the original deployment", (t) => {
+  const f = fixture(t);
+  const key = "team-board/main.js";
+  writeBundledMod(f, key, "bundled");
+  f.install({ agentsFilter: ["codex"] });
+  const alternate = join(f.root, "other-desktop");
+  const personal = join(alternate, "mods", key);
+  mkdirSync(dirname(personal), { recursive: true });
+  writeFileSync(personal, "bundled");
+
+  writeBundledMod(f, key, "upgrade");
+  const added = "team-board/icon.svg";
+  writeBundledMod(f, added, "<svg/>");
+  const { actions } = f.install({ agentsFilter: ["codex"], herdrAppHome: alternate });
+  assert.ok(actions.some(({ action, path }) => action === "preserve" && path === personal));
+  assert.equal(readFileSync(personal, "utf8"), "bundled");
+  assert.deepEqual(readJson(f.modsManifest), {
+    version: 1, roots: {
+      [f.modsDest]: { [key]: sha256("bundled") },
+      [join(alternate, "mods")]: { [added]: sha256("<svg/>") },
+    },
+  });
+  f.uninstall({ herdrAppHome: alternate });
+  assert.equal(readFileSync(personal, "utf8"), "bundled");
+  assert.equal(existsSync(join(alternate, "mods", added)), false);
+  assertModManifest(f, { [key]: sha256("bundled") });
+  assert.equal(readFileSync(join(f.modsDest, key), "utf8"), "bundled");
+  f.uninstall();
+  assert.equal(existsSync(join(f.modsDest, key)), false);
+});
+
+test("Desktop symlink and case aliases use the same canonical Mod root", (t) => {
+  const f = fixture(t);
+  const key = "team-board/main.js";
+  const alias = join(f.root, "alias");
+  symlinkSync(f.herdrAppHome, alias, "dir");
+  writeBundledMod(f, key, "old");
+  f.install({ agentsFilter: ["codex"], herdrAppHome: alias });
+  assertModManifest(f, { [key]: sha256("old") });
+
+  const uppercase = join(f.root, "DESKTOP");
+  const alternate = existsSync(uppercase) ? uppercase : f.herdrAppHome;
+  writeBundledMod(f, key, "new");
+  f.install({ agentsFilter: ["codex"], herdrAppHome: alternate });
+  assert.equal(readFileSync(join(f.modsDest, key), "utf8"), "new");
+  assertModManifest(f, { [key]: sha256("new") });
+  f.uninstall({ herdrAppHome: alias });
+  assert.equal(existsSync(join(f.modsDest, key)), false);
+});
+
+test("a flat Mod manifest is migrated only at the default Desktop deployment", (t) => {
+  const f = fixture(t);
+  const key = "team-board/main.js";
+  const asset = "team-board/icon.svg";
+  const defaultMods = join(f.homeDir, ".config", "herdr-app", "mods");
+  const legacy = { [key]: sha256("old") };
+  for (const dir of [f.modsDest, defaultMods]) {
+    mkdirSync(join(dir, "team-board"), { recursive: true });
+    writeFileSync(join(dir, key), "old");
+  }
+  mkdirSync(dirname(f.modsManifest));
+  writeJson(f.modsManifest, legacy);
+  writeBundledMod(f, key, "new");
+  writeBundledMod(f, asset, "<svg/>");
+
+  f.uninstall();
+  assert.deepEqual(readJson(f.modsManifest), legacy);
+  f.install({ agentsFilter: ["codex"] });
+  assert.equal(readFileSync(join(f.modsDest, key), "utf8"), "old");
+  f.install({ agentsFilter: ["codex"], herdrAppHome: undefined });
+  assert.equal(readFileSync(join(defaultMods, key), "utf8"), "new");
+  assert.deepEqual(readJson(f.modsManifest), {
+    version: 1, roots: {
+      [f.modsDest]: { [asset]: sha256("<svg/>") },
+      [defaultMods]: { [asset]: sha256("<svg/>"), [key]: sha256("new") },
+    },
+  });
+});
+
+test("install and uninstall refuse Mod destinations inside the source repository", (t) => {
+  const f = fixture(t);
+  const key = "team-board/main.js";
+  const alias = join(f.root, "source-alias");
+  symlinkSync(f.repoRoot, alias, "dir");
+  const nested = join(f.repoRoot, "desktop");
+  const forbidden = /Mod deployment inside the source repository/;
+  assert.throws(() => f.install({ herdrAppHome: nested, dryRun: true }), forbidden);
+
+  writeBundledMod(f, key, "source");
+  mkdirSync(dirname(f.modsManifest), { recursive: true });
+  writeJson(f.modsManifest, { version: 1, roots: { [f.modsSource]: { [key]: sha256("source") } } });
+  assert.throws(() => f.uninstall({ herdrAppHome: alias }), forbidden);
+  assert.throws(() => f.install({ herdrAppHome: alias, force: true }), forbidden);
+  assert.equal(readFileSync(join(f.modsSource, key), "utf8"), "source");
+});
+
+test("install copies bundled Mod assets and records their hashes, skipping previews and recipes", (t) => {
+  const f = fixture(t);
+  const script = "export const version = 1;\n";
+  const png = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/bWQAAAAASUVORK5CYII=", "base64");
+  const avatar = "team-board/avatars/lead.png";
+  writeBundledMod(f, "team-board/main.js", script);
+  writeBundledMod(f, avatar, png);
+  for (const folder of ["", "team-board/", "team-board/avatars/"]) {
+    for (const name of ["RECIPE.md", "preview.png", ".DS_Store"]) {
+      writeBundledMod(f, folder + name, "ignored");
+    }
+  }
+  writeBundledMod(f, "root-only.txt", "Mods must be directories");
+
+  f.install({ agentsFilter: ["codex"], herdrAppHome: undefined });
+
+  const modsDest = join(f.homeDir, ".config", "herdr-app", "mods");
+  assert.deepEqual(readdirSync(modsDest), ["team-board"]);
+  assert.deepEqual(readdirSync(join(modsDest, "team-board")).sort(), ["avatars", "main.js"]);
+  assert.deepEqual(readdirSync(join(modsDest, "team-board/avatars")), ["lead.png"]);
+  assert.equal(readFileSync(join(modsDest, "team-board/main.js"), "utf8"), script);
+  assert.deepEqual(readFileSync(join(modsDest, avatar)), png);
+  assertModManifest(f, {
+    [avatar]: sha256(png), "team-board/main.js": sha256(script),
+  }, modsDest);
+});
+
+test("install excludes only a Mod's top-level assets directory from deployment and its manifest", (t) => {
+  const f = fixture(t);
+  const privateFiles = ["team-board/assets/claude-ref.png", "another-mod/assets/nested/source.png"];
+  const publicFiles = ["team-board/avatars/claude-idle.svg", "another-mod/ui/assets/icon.svg", "third-mod/assets"];
+  for (const key of [...privateFiles, ...publicFiles]) writeBundledMod(f, key, key);
+  f.install({ agentsFilter: ["codex"] });
+  for (const mod of ["team-board", "another-mod"]) assert.equal(existsSync(join(f.modsDest, mod, "assets")), false);
+  for (const key of publicFiles) assert.equal(readFileSync(join(f.modsDest, key), "utf8"), key);
+  assertModManifest(f, Object.fromEntries(publicFiles.map((key) => [key, sha256(key)])));
+});
+
+test("install upgrades unchanged managed Mod files and preserves edited and unowned files", (t) => {
+  const f = fixture(t);
+  const files = {
+    main: "team-board/main.js", edited: "team-board/settings.json",
+    unchanged: "team-board/config.json", unowned: "team-board/local.js",
+  };
+  for (const name of Object.values(files)) writeBundledMod(f, name, "original");
+  const mod = (name) => join(f.modsDest, files[name]);
+  mkdirSync(dirname(mod("unowned")), { recursive: true });
+  writeFileSync(mod("unowned"), "original");
+  f.install({ agentsFilter: ["codex"] });
+  const originalInode = lstatSync(mod("unchanged")).ino;
+
+  writeFileSync(mod("edited"), "user settings");
+  for (const name of ["main", "edited", "unowned"]) writeBundledMod(f, files[name], "updated");
+  const result = f.install({ agentsFilter: ["codex"] });
+
+  assert.equal(readFileSync(mod("main"), "utf8"), "updated");
+  assert.equal(readFileSync(mod("edited"), "utf8"), "user settings");
+  assert.equal(readFileSync(mod("unowned"), "utf8"), "original");
+  assert.equal(lstatSync(mod("unchanged")).ino, originalInode);
+  assert.ok(result.actions.some(({ action, path }) => action === "replace" && path === mod("main")));
+  assert.deepEqual(result.actions.find(({ path }) => path === mod("edited")),
+    { action: "preserve", path: mod("edited"), reason: "User modified mod file" },
+  );
+  assert.deepEqual(result.actions.find(({ path }) => path === mod("unowned")),
+    { action: "preserve", path: mod("unowned"), reason: "File already exists" },
+  );
+  assertModManifest(f, {
+    [files.main]: sha256("updated"), [files.edited]: sha256("original"), [files.unchanged]: sha256("original"),
+  });
+});
+
+test("install --force replaces edited Mod files and symlinks", (t) => {
+  const f = fixture(t);
+  const main = "team-board/main.js";
+  const asset = "team-board/icon.svg";
+  writeBundledMod(f, main, "original");
+  f.install({ agentsFilter: ["codex"] });
+  writeFileSync(join(f.modsDest, main), "user edit");
+  writeBundledMod(f, main, "upgrade");
+  writeBundledMod(f, asset, "<svg/>");
+  const userFile = join(f.root, "personal.svg");
+  writeFileSync(userFile, "user artwork");
+  symlinkSync(userFile, join(f.modsDest, asset), "file");
+
+  const args = ["install", "--force", "--agents", "codex", "--bin-dir", f.binDir];
+  const result = f.cli(...args);
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(readFileSync(join(f.modsDest, main), "utf8"), "upgrade");
+  assert.equal(lstatSync(join(f.modsDest, asset)).isFile(), true);
+  assert.equal(readFileSync(join(f.modsDest, asset), "utf8"), "<svg/>");
+  assert.equal(readFileSync(userFile, "utf8"), "user artwork");
+  assertModManifest(f, { [main]: sha256("upgrade"), [asset]: sha256("<svg/>") });
+});
+
+test("install --force refuses to replace a directory with a bundled Mod file", (t) => {
+  const f = fixture(t);
+  const key = "team-board/main.js";
+  const target = join(f.modsDest, key);
+  writeBundledMod(f, key, "script");
+  mkdirSync(target, { recursive: true });
+  writeFileSync(join(target, "notes.md"), "keep");
+
+  assert.throws(() => f.install({ force: true, agentsFilter: ["codex"] }), /Cannot replace .*main\.js with a file/);
+  assert.equal(readFileSync(join(target, "notes.md"), "utf8"), "keep");
+  assert.equal(existsSync(f.modsManifest), false);
+  assert.equal(existsSync(f.workspace), false);
+});
+
+test("install --dry-run previews Mod files without creating a destination or manifest", (t) => {
+  const f = fixture(t);
+  const file = "team-board/avatars/lead.png";
+  writeBundledMod(f, file, Buffer.from([0x89, 0x50, 0x4e, 0x47, 0, 0xff]));
+  const before = readdirSync(f.root).sort();
+  const options = { agentsFilter: ["codex"] };
+  const plan = f.install({ ...options, dryRun: true });
+  assert.ok(plan.actions.some(({ action, path }) => action === "copy" && path === join(f.modsDest, file)));
+  assert.ok(plan.actions.some(({ action, path }) => action === "record-mods" && path === f.modsManifest));
+  assert.deepEqual(readdirSync(f.root).sort(), before);
+  assert.deepEqual(readdirSync(f.herdrAppHome), []);
+  assert.deepEqual(readdirSync(f.homeDir), []);
+  assert.deepEqual(f.install(options), plan);
+});
+
+test("install prunes retired managed Mod files and preserves retired user edits", (t) => {
+  const f = fixture(t);
+  const retired = ["team-board/old/avatars/lead.png", "old-board/main.js"];
+  const edited = "team-board/old/settings.json";
+  const active = "team-board/main.js";
+  for (const name of [...retired, edited, active]) writeBundledMod(f, name, "bundled");
+  const options = { agentsFilter: ["codex"] };
+  f.install(options);
+  writeFileSync(join(f.modsDest, edited), "user settings");
+  for (const name of [...retired, edited]) unlinkSync(join(f.modsSource, name));
+
+  const result = f.install(options);
+  assert.ok(result.actions.some(({ action, path }) => action === "preserve" && path === join(f.modsDest, edited)));
+  assert.deepEqual(readdirSync(join(f.modsDest, "team-board/old")), ["settings.json"]);
+  assert.equal(existsSync(join(f.modsDest, "old-board")), false);
+  assert.equal(readFileSync(join(f.modsDest, edited), "utf8"), "user settings");
+  assertModManifest(f, { [edited]: sha256("bundled"), [active]: sha256("bundled") });
+});
+
+test("install retires recorded Mod files when the entire bundled directory is missing", (t) => {
+  const f = fixture(t);
+  const key = "team-board/avatars/lead.png";
+  writeBundledMod(f, key, "bundled");
+  f.install({ agentsFilter: ["codex"] });
+  fs.renameSync(f.modsSource, join(f.root, "retired-sources"));
+  const result = f.install({ agentsFilter: ["codex"] });
+  assert.ok(result.actions.some(({ action, path }) => action === "remove-mod" && path === join(f.modsDest, key)));
+  assert.deepEqual(readdirSync(f.modsDest), []);
+  assertModManifest(f, {});
+});
+
+test("install replaces a retired managed Mod directory with a file only after its contents are removed", (t) => {
+  const f = fixture(t);
+  const folder = "team-board/icons";
+  const keys = [folder + "/lead.png", folder + "/nested/worker.png"];
+  const options = { agentsFilter: ["codex"] };
+  for (const key of keys) writeBundledMod(f, key, "old asset");
+  f.install(options);
+  fs.renameSync(join(f.modsSource, folder), join(f.root, "retired-assets"));
+  writeBundledMod(f, folder, "new asset");
+  const personal = join(f.modsDest, folder, "person.svg");
+  writeFileSync(personal, "personal");
+
+  const { actions } = f.install(options);
+  assert.ok(actions.some(({ action, path }) => action === "preserve" && path === join(f.modsDest, folder)));
+  assert.equal(readFileSync(personal, "utf8"), "personal");
+  for (const key of keys) assert.equal(existsSync(join(f.modsDest, key)), false);
+  unlinkSync(personal);
+
+  // Recreate the old managed directories to verify conversion within a single install.
+  for (const key of keys) {
+    mkdirSync(dirname(join(f.modsDest, key)), { recursive: true });
+    writeFileSync(join(f.modsDest, key), "old asset");
+  }
+  writeJson(f.modsManifest, { version: 1, roots: {
+    [f.modsDest]: Object.fromEntries(keys.map((key) => [key, sha256("old asset")])),
+  } });
+  const final = f.install(options);
+  const copy = final.actions.findIndex(({ action, path }) => action === "copy" && path === join(f.modsDest, folder));
+  assert.ok(copy > final.actions.findLastIndex(({ action }) => action === "remove-mod"));
+  assert.equal(readFileSync(join(f.modsDest, folder), "utf8"), "new asset");
+  assertModManifest(f, { [folder]: sha256("new asset") });
+});
+
+test("install can replace a retired managed file with a Mod subdirectory", (t) => {
+  const f = fixture(t);
+  const folder = "team-board/icons";
+  const avatar = folder + "/lead.png";
+  const options = { agentsFilter: ["codex"] };
+  writeBundledMod(f, folder, "legacy single file");
+  f.install(options);
+  unlinkSync(join(f.modsSource, folder));
+  writeBundledMod(f, avatar, "new asset");
+
+  f.install(options);
+  assert.equal(readFileSync(join(f.modsDest, avatar), "utf8"), "new asset");
+  assertModManifest(f, { [avatar]: sha256("new asset") });
+});
+
+function interruptedModDirectoryReplacement(t) {
+  const f = fixture(t);
+  const parent = "team-board/icons";
+  const obsolete = [parent + "/old.png", parent + "/nested/icon.svg"];
+  const options = { agentsFilter: ["codex"] };
+  for (const key of obsolete) writeBundledMod(f, key, "old asset");
+  f.install(options);
+  fs.renameSync(join(f.modsSource, parent), join(f.root, "retired-assets"));
+  writeBundledMod(f, parent, "new asset");
+
+  const target = join(f.modsDest, parent);
+  const rename = fs.renameSync;
+  fs.renameSync = (from, to) => {
+    rename(from, to);
+    if (to === target) throw new Error("interrupted after publishing Mod file");
+  };
+  syncBuiltinESMExports();
+  try {
+    assert.throws(() => f.install(options), /interrupted after publishing Mod file/);
+  } finally {
+    fs.renameSync = rename;
+    syncBuiltinESMExports();
+  }
+  assert.equal(readFileSync(target, "utf8"), "new asset");
+  assertModManifest(f, {
+    [parent]: sha256("new asset"), ...Object.fromEntries(obsolete.map((key) => [key, sha256("old asset")])),
+  });
+
+  return { f, options, parent, target, obsolete };
+}
+
+test("retry forgets retired Mod children after an interrupted directory-to-file replacement", (t) => {
+  const { f, options, parent, target, obsolete } = interruptedModDirectoryReplacement(t);
+  const { actions } = f.install(options);
+  assert.equal(actions.some(({ action, path }) => action === "preserve" && path.startsWith(target + "/")), false);
+  assertModManifest(f, { [parent]: sha256("new asset") });
+
+  unlinkSync(target);
+  const userFile = join(f.modsDest, obsolete[0]);
+  mkdirSync(dirname(userFile));
+  writeFileSync(userFile, "old asset");
+  f.uninstall();
+  assert.equal(readFileSync(userFile, "utf8"), "old asset");
+});
+
+test("a later Mod release forgets old children even after retiring their replacement", (t) => {
+  const { f, options, parent, target, obsolete } = interruptedModDirectoryReplacement(t);
+  unlinkSync(join(f.modsSource, parent));
+  const { actions } = f.install(options);
+  assert.equal(actions.some(({ action, path }) => action === "preserve" && path.startsWith(target + "/")), false);
+  assert.equal(existsSync(target), false);
+  assertModManifest(f, {});
+
+  const userFile = join(f.modsDest, obsolete[0]);
+  mkdirSync(dirname(userFile), { recursive: true });
+  writeFileSync(userFile, "old asset");
+  f.uninstall();
+  assert.equal(readFileSync(userFile, "utf8"), "old asset");
+});
+
+test("a later Mod release forgets old children when the parent matches the current bundle", (t) => {
+  const { f, options, parent, target } = interruptedModDirectoryReplacement(t);
+  writeBundledMod(f, parent, "newest asset");
+  writeFileSync(target, "newest asset");
+
+  const { actions } = f.install(options);
+  assert.equal(actions.some(({ action, path }) => action === "preserve" && path.startsWith(target + "/")), false);
+  assertModManifest(f, { [parent]: sha256("new asset") });
+});
+
+test("uninstall recognizes retired Mod children after an interrupted directory-to-file replacement", (t) => {
+  const { f, target } = interruptedModDirectoryReplacement(t);
+  const { actions } = f.uninstall();
+  assert.equal(actions.some(({ action, path }) => action === "preserve" && path.startsWith(target + "/")), false);
+  assert.equal(existsSync(target), false);
+  assertModManifest(f, {});
+});
+
+test("forced Mod replacement forgets retired children blocked by a replaced link", (t) => {
+  const f = fixture(t);
+  const parent = "team-board/icons";
+  const child = parent + "/old.png";
+  const options = { agentsFilter: ["codex"] };
+  writeBundledMod(f, child, "old asset");
+  f.install(options);
+  fs.renameSync(join(f.modsSource, parent), join(f.root, "retired-assets"));
+  writeBundledMod(f, parent, "new asset");
+
+  const target = join(f.modsDest, parent);
+  const backup = join(f.root, "backup");
+  fs.renameSync(target, backup);
+  symlinkSync(backup, target, "dir");
+  const { actions } = f.install({ ...options, force: true });
+  assert.equal(actions.some(({ action, path }) => action === "preserve" && path === join(f.modsDest, child)), false);
+  assertModManifest(f, { [parent]: sha256("new asset") });
+  assert.equal(readFileSync(target, "utf8"), "new asset");
+  assert.equal(readFileSync(join(backup, "old.png"), "utf8"), "old asset");
+});
+
+test("uninstall removes unchanged Mod assets and empty directories while preserving user files", (t) => {
+  const f = fixture(t);
+  const removed = ["team-board/main.js", "team-board/avatars/lead.png", "another-mod/icons/icon.svg"];
+  const edited = "team-board/settings.json";
+  for (const name of [...removed, edited]) writeBundledMod(f, name, "bundled");
+  f.install({ agentsFilter: ["codex"] });
+  writeFileSync(join(f.modsDest, edited), "user settings");
+  writeFileSync(join(f.modsDest, "team-board/user.js"), "bundled");
+  const manifestBefore = readFileSync(f.modsManifest, "utf8");
+
+  const preview = f.cli("uninstall", "--dry-run", "--bin-dir", f.binDir);
+  assert.equal(preview.status, 0, preview.stderr);
+  const { actions } = JSON.parse(preview.stdout);
+  for (const file of removed) {
+    assert.ok(actions.some(({ action, path }) => action === "remove-mod" && path === join(f.modsDest, file)));
+    assert.equal(readFileSync(join(f.modsDest, file), "utf8"), "bundled");
+  }
+  assert.ok(actions.some(({ action, path }) => action === "preserve" && path === join(f.modsDest, edited)));
+  assert.ok(actions.some(({ action, path }) => action === "clear-mods" && path === f.modsManifest));
+  assert.equal(readFileSync(f.modsManifest, "utf8"), manifestBefore);
+
+  const result = f.cli("uninstall", "--bin-dir", f.binDir);
+  assert.equal(result.status, 0, result.stderr);
+  assert.deepEqual(readdirSync(f.modsDest), ["team-board"]);
+  assert.deepEqual(readdirSync(join(f.modsDest, "team-board")).sort(), ["settings.json", "user.js"]);
+  assert.equal(readFileSync(join(f.modsDest, edited), "utf8"), "user settings");
+  assert.equal(readFileSync(join(f.modsDest, "team-board/user.js"), "utf8"), "bundled");
+  assertModManifest(f, {});
+  assert.deepEqual(f.uninstall().actions, []);
+});
+
+test("uninstall resumes pruning ancestors of missing managed Mod files", (t) => {
+  const f = fixture(t);
+  const key = "team-board/avatars/lead.png";
+  const target = join(f.modsDest, key);
+  writeBundledMod(f, key, "bundled");
+  f.install({ agentsFilter: ["codex"] });
+  unlinkSync(target);
+  fs.rmdirSync(dirname(target));
+
+  f.uninstall();
+  assert.deepEqual(readdirSync(f.modsDest), []);
+  assertModManifest(f, {});
+});
+
+test("uninstall preserves matched Mod content behind a directory symlink", (t) => {
+  const f = fixture(t);
+  const file = "team-board/main.js";
+  writeBundledMod(f, file, "bundled");
+  f.install({ agentsFilter: ["codex"] });
+  const modDir = join(f.modsDest, "team-board");
+  const externalDir = join(f.root, "personal");
+  fs.renameSync(modDir, externalDir);
+  symlinkSync(externalDir, modDir, "dir");
+
+  const { actions } = f.uninstall();
+  assert.ok(actions.some(({ action, path }) => action === "preserve" && path === join(f.modsDest, file)));
+  assert.equal(readFileSync(join(externalDir, "main.js"), "utf8"), "bundled");
+  assert.equal(lstatSync(modDir).isSymbolicLink(), true);
+  assertModManifest(f, {});
+});
+
+test("uninstall rejects a Mod manifest entry that escapes the Mods directory", (t) => {
+  const f = fixture(t);
+  const file = join(f.herdrAppHome, "personal.js");
+  f.install({ agentsFilter: ["codex"] });
+  writeFileSync(file, "personal");
+  writeJson(f.modsManifest, { "../personal.js": sha256("personal") });
+
+  assert.throws(() => f.uninstall(), /must contain relative Mod paths and SHA-256 hashes/);
+  assert.equal(readFileSync(file, "utf8"), "personal");
+  assert.ok(lstatSync(f.link).isSymbolicLink());
+});
+
+test("interrupted Mod upgrades can be retried or uninstalled on either side of replacement", async (t) => {
+  for (const swapped of [false, true]) {
+    for (const command of ["install", "uninstall"]) {
+      await t.test((swapped ? "after" : "before") + " replacement, then " + command, (subtest) => {
+        const f = fixture(subtest);
+        const key = "team-board/main.js";
+        const target = join(f.modsDest, key);
+        const options = { agentsFilter: ["codex"] };
+        writeBundledMod(f, key, "old");
+        f.install(options);
+        writeBundledMod(f, key, "new");
+
+        const rename = fs.renameSync;
+        fs.renameSync = (from, to) => {
+          if (to !== target || swapped) rename(from, to);
+          if (to === target) throw new Error("interrupted Mod upgrade");
+        };
+        syncBuiltinESMExports();
+        try {
+          assert.throws(() => f.install(options), /interrupted Mod upgrade/);
+        } finally {
+          fs.renameSync = rename;
+          syncBuiltinESMExports();
+        }
+        assert.equal(readFileSync(target, "utf8"), swapped ? "new" : "old");
+
+        if (command === "install") {
+          f.install(options);
+          assert.equal(readFileSync(target, "utf8"), "new");
+          assertModManifest(f, { [key]: sha256("new") });
+        } else {
+          f.uninstall();
+          assert.equal(existsSync(dirname(target)), false);
+          assertModManifest(f, {});
+        }
+      });
+    }
+  }
+});
+
+test("install and uninstall hold the same lock across Mod changes", (t) => {
+  const f = fixture(t);
+  const key = "team-board/main.js";
+  const source = join(f.modsSource, key);
+  const target = join(f.modsDest, key);
+  writeBundledMod(f, key, "bundled");
+  const options = { agentsFilter: ["codex"] };
+  const copy = fs.copyFileSync;
+  const unlink = fs.unlinkSync;
+  const args = ["--bin-dir", f.binDir];
+  function assertLocked(command) {
+    const [owner] = readdirSync(f.lock);
+    assert.equal(readJson(join(f.lock, owner)).pid, process.pid);
+    const contender = f.cli(command, ...args);
+    assert.equal(contender.status, 1, contender.stderr);
+    assert.match(contender.stderr, /another herdr-lead (install or uninstall|setup).*\.install\.lock/i);
+    const preview = f.cli(command, "--dry-run", ...args);
+    assert.equal(preview.status, 0, preview.stderr);
+  }
+  fs.copyFileSync = (from, ...args) => {
+    if (from === source) assertLocked("uninstall");
+    return copy(from, ...args);
+  };
+  fs.unlinkSync = (path) => {
+    if (path === target) assertLocked("install");
+    return unlink(path);
+  };
+  syncBuiltinESMExports();
+  try {
+    f.install(options);
+    assert.equal(existsSync(f.lock), false);
+    assertModManifest(f, { [key]: sha256("bundled") });
+    f.uninstall();
+    assert.equal(existsSync(f.lock), false);
+    assert.equal(existsSync(target), false);
+    assertModManifest(f, {});
+  } finally {
+    fs.copyFileSync = copy;
+    fs.unlinkSync = unlink;
+    syncBuiltinESMExports();
+  }
+});
+
+test("install reclaims an expired lock only after verifying that its PID exited", (t) => {
+  const f = fixture(t);
+  const inactive = spawnSync(process.execPath, ["-e", ""]);
+  assert.equal(inactive.status, 0);
+  assert.throws(() => process.kill(inactive.pid, 0), { code: "ESRCH" });
+  const old = new Date(Date.now() - 60 * 60 * 1000);
+  mkdirSync(dirname(f.lock), { recursive: true });
+  const options = { agentsFilter: ["codex"] };
+  writeJson(f.lock, { pid: inactive.pid });
+  assert.throws(() => f.install(options), /another herdr-lead .*\.install\.lock/i);
+  writeJson(f.lock, { pid: process.pid });
+  fs.utimesSync(f.lock, old, old);
+  assert.throws(() => f.install(options), /another herdr-lead .*\.install\.lock/i);
+  assert.equal(readJson(f.lock).pid, process.pid);
+  assert.equal(existsSync(f.workspace), false);
+
+  writeJson(f.lock, { pid: inactive.pid });
+  fs.utimesSync(f.lock, old, old);
+  f.install(options);
+  assert.equal(existsSync(f.lock), false);
+  assert.ok(existsSync(f.workspace));
+});
+
+test("setup publishes a complete PID lock without exposing an empty lock", (t) => {
+  const f = fixture(t);
+  const write = fs.writeFileSync;
+  let observed = false;
+  fs.writeFileSync = (path, contents, ...args) => {
+    if (typeof contents === "string" && contents.startsWith('{"pid":')) {
+      observed = true;
+      assert.equal(existsSync(f.lock), false);
+      const { pid, createdAt } = JSON.parse(contents);
+      assert.equal(pid, process.pid);
+      assert.ok(Number.isFinite(createdAt) && createdAt > 0);
+    }
+    return write(path, contents, ...args);
+  };
+  syncBuiltinESMExports();
+  try {
+    f.install({ agentsFilter: ["codex"] });
+  } finally {
+    fs.writeFileSync = write;
+    syncBuiltinESMExports();
+  }
+  assert.equal(observed, true);
+  assert.equal(existsSync(f.lock), false);
+});
+
+test("install and uninstall recover expired empty or damaged locks and reaper artifacts", (t) => {
+  const f = fixture(t);
+  const old = new Date(Date.now() - 10_000);
+  mkdirSync(dirname(f.lock), { recursive: true });
+  const options = { agentsFilter: ["codex"] };
+  for (const [contents, run] of [["", () => f.install(options)], ["{invalid", () => f.uninstall()]]) {
+    writeFileSync(f.lock, contents);
+    assert.throws(run, /another herdr-lead .*\.install\.lock/i);
+    assert.equal(readFileSync(f.lock, "utf8"), contents);
+    fs.utimesSync(f.lock, old, old);
+    const reap = f.lock + ".reap-" + lstatSync(f.lock).ino;
+    const orphan = f.lock + ".reap-orphan";
+    for (const path of [reap, orphan]) {
+      writeFileSync(path, contents);
+      fs.utimesSync(path, old, old);
+    }
+    run();
+    for (const path of [f.lock, reap, orphan]) assert.equal(existsSync(path), false);
+  }
+});
+
+test("setup recovers after a process dies before or after publishing the lock", {
+  skip: process.platform === "win32",
+}, async (t) => {
+  const script = `
+import fs from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
+import { installLead } from ${JSON.stringify(new URL("../src/install.mjs", import.meta.url).href)};
+const [options, lock, phase] = process.argv.slice(1);
+const rename = fs.renameSync;
+fs.renameSync = (from, to) => {
+  if (to !== lock) return rename(from, to);
+  if (phase === "after") rename(from, to);
+  process.kill(process.pid, "SIGKILL");
+};
+syncBuiltinESMExports();
+installLead(JSON.parse(options));
+`;
+  for (const phase of ["before", "after"]) {
+    await t.test(phase, (subtest) => {
+      const f = fixture(subtest);
+      const { repoRoot, homeDir, binDir, herdrAppHome, pathEnv } = f;
+      const options = { repoRoot, homeDir, binDir, herdrAppHome, pathEnv, agentsFilter: ["codex"] };
+      const result = spawnSync(process.execPath,
+        ["--input-type=module", "-e", script, JSON.stringify(options), f.lock, phase], {
+          cwd: f.root, env: { HOME: homeDir, USERPROFILE: homeDir }, encoding: "utf8", timeout: 5000,
+        });
+      assert.ifError(result.error);
+      assert.equal(result.signal, "SIGKILL", result.stderr);
+      const configDir = dirname(f.lock);
+      const [entry] = readdirSync(configDir);
+      assert.equal(existsSync(f.lock), phase === "after");
+      const directory = join(configDir, entry);
+      const [name] = readdirSync(directory);
+      const owner = join(directory, name);
+      assert.equal(readJson(owner).pid, result.pid);
+      const old = new Date(Date.now() - 60 * 60 * 1000);
+      fs.utimesSync(owner, old, old);
+
+      f.install({ ...options, dryRun: true });
+      assert.ok(existsSync(owner));
+      f.install(options);
+      assert.equal(readdirSync(configDir).some((name) => name.startsWith(".install.lock")), false);
+      assert.ok(existsSync(f.workspace));
+    });
+  }
+});
+
+test("install rejects a Mod copy when ownership changes during setup", (t) => {
+  const f = fixture(t);
+  const key = "team-board/main.js";
+  const source = join(f.modsSource, key);
+  writeBundledMod(f, key, "bundled");
+  const options = { agentsFilter: ["codex"] };
+  const copy = fs.copyFileSync;
+  fs.copyFileSync = (from, ...args) => {
+    copy(from, ...args);
+    if (from === source) writeJson(f.modsManifest, { version: 1, roots: {} });
+  };
+  syncBuiltinESMExports();
+  try {
+    assert.throws(() => f.install(options), /installed-mods\.json changed during setup/);
+  } finally {
+    fs.copyFileSync = copy;
+    syncBuiltinESMExports();
+  }
+  assert.equal(existsSync(join(f.modsDest, key)), false);
+  assert.equal(existsSync(f.lock), false);
+  assertModManifest(f, {});
+  f.install(options);
+  assert.equal(readFileSync(join(f.modsDest, key), "utf8"), "bundled");
 });
 
 test("repeat install preserves user programs, workspace edits, and agent overrides", (t) => {
@@ -629,7 +1342,7 @@ test("global write records ownership first and rejects a byte-only concurrent ed
   const write = fs.writeFileSync;
   fs.writeFileSync = (path, ...args) => {
     write(path, ...args);
-    if (dirname(path) === dirname(f.agyMcp) && path !== f.agyMcp) {
+    if (typeof path === "string" && dirname(path) === dirname(f.agyMcp) && path !== f.agyMcp) {
       assert.deepEqual(readJson(f.mcpManifest), { agyGlobal: true });
       write(f.agyMcp, concurrentEdit);
     }

@@ -8,8 +8,8 @@ import {
   WORKER_PLACEMENTS, WORKER_ROLES,
 } from "./config.mjs";
 import {
-  assertNoAgyAgentFlag, buildModelEffortArgs, buildWorkerRoleArgs, cliName, findExecutable, hasWorkerArgDelimiter,
-  spawnWithSignals, workerCanWrite, workerSubagentLockout, workerWriteCapability,
+  assertNoAgyAgentFlag, buildModelEffortArgs, buildWorkerRoleArgs, cliName, explicitModel, findExecutable,
+  hasWorkerArgDelimiter, spawnWithSignals, workerCanWrite, workerSubagentLockout, workerWriteCapability,
 } from "./launcher.mjs";
 
 const exec = promisify(execFile);
@@ -280,6 +280,7 @@ export function resolveWorkerSpawnSpec({
   const args = buildWorkerRoleArgs(workerCmd, { role, args: [...(tierConfig.args ?? []), ...extraArgs] });
   const workerArgs = [...buildModelEffortArgs(workerCmd, { model, effort, args })];
   const workerCli = cliName(workerCmd);
+  const effectiveModel = explicitModel(workerCmd, workerArgs);
   const writeCapability = role === "review" ? "false" : workerWriteCapability(workerCmd, workerArgs);
   const subagentLockout = workerSubagentLockout(workerCmd, workerArgs);
   if (task !== undefined) {
@@ -307,7 +308,7 @@ export function resolveWorkerSpawnSpec({
   if (teamConfig?.teamId) labels["herdr.team_id"] = teamConfig.teamId;
   labels["herdr.worker_cli"] = basename(workerCmd);
   labels[WRITE_CAPABILITY] = writeCapability;
-  if (model != null) labels["herdr.worker_model"] = model;
+  if (effectiveModel !== undefined) labels["herdr.worker_model"] = effectiveModel;
   if (effort != null) labels["herdr.worker_effort"] = effort;
 
   const hcArgs = ["run", "--bg", "--outlive-parent", "--no-notify"];
