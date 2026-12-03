@@ -10,7 +10,7 @@ English | [简体中文](README.zh-CN.md)
 
 - **Isolated Lead workspace**: the Lead runs inside `~/.config/herdr-lead/workspace` to plan, dispatch, and verify work, while Workers run directly inside your target repository—keeping rules separate and preserving the Lead's role across `/compact` and restarts.
 - **Role separation and permission checks**: built-in `coder` (write), `reviewer` (read-only), and `pm` (read-only) duties. Read-only roles launch in read-only mode (filesystem read-only sandbox for Codex; `plan` mode for Antigravity and Claude), and write-flagged tasks or write skills verify launch arguments before dispatch.
-- **Mix and match CLIs**: combine Antigravity (`agy`), Codex (`codex`), Claude Code (`claude`), and other CLIs in one Space. Every Worker runs in a persistent Herdr terminal that you can inspect or take over anytime.
+- **Mix and match CLIs**: combine Antigravity (`agy`), Codex (`codex`), Claude Code (`claude`), and other CLIs freely across Lead and Workers (for example, running one CLI across all roles, or mixing `agy`, `claude`, and `codex` across Lead, coding, and review). Every Worker runs in a persistent Herdr terminal that you can inspect or take over anytime.
 - **Quota and single-agent controls**: configure per-duty team slots and Space-wide live Worker limits (`maxWorkers`) in `.herdr/team.json`; when full, `spawn` rejects new launches and suggests idle reuse candidates. Skill-backed turns prepend single-agent instructions, and runtime subagent-lockout flags can be configured in `workers.json`.
 - **Bundled Team Board sidebar**: synced automatically by `herdr-lead install` into Herdr Desktop, showing the Lead, duty rosters, model avatars, and live `WORKING` / `BLOCKED` / `✓ DONE` / `IDLE` states with click-to-focus navigation.
 - **Local trusted Skills**: register custom skills in `~/.config/herdr-lead/skills.json` backed by `skills/<id>/SKILL.md`, injected per turn with write-permission gating and optional SHA-256 verification.
@@ -44,7 +44,7 @@ flowchart LR
 
 - **Node.js `>= 20.0.0`** (zero third-party runtime dependencies—**no `npm install` needed**)
 - **Herdr Desktop (`herdr-app`)** and a working **herdr-core (`hc`)** setup
-- At least one signed-in coding CLI (recommended setup: `agy`, `claude`, or `codex` as Lead; `codex` as Worker)
+- At least one signed-in coding CLI (for example, `agy`, `claude`, or `codex`; Lead and Workers can use the same CLI or mix and match, such as `claude` + `codex` or `agy` + `claude`)
 - Make sure `~/.local/bin` is on your `PATH` (or pass `--bin-dir <dir>` during install to target another directory on your `PATH`)
 
 ### Step 1: Clone and Install
@@ -74,7 +74,7 @@ The bundled `~/.config/herdr-lead/workers.json` contains placeholder model names
 herdr-lead workers
 ```
 
-Edit `~/.config/herdr-lead/workers.json` to match models your CLI actually supports. Example:
+Edit `~/.config/herdr-lead/workers.json` to match the CLIs and models you use (the example below mixes three CLIs, or you can point every tier to the same CLI):
 
 ```json
 {
@@ -84,24 +84,23 @@ Edit `~/.config/herdr-lead/workers.json` to match models your CLI actually suppo
     "fast": {
       "when": "Copy edits, log checks, small fixes, single-file tests",
       "cmd": "codex",
-      "model": "gpt-6.2-sol",
+      "model": "<your-codex-model>",
       "effort": "low",
       "args": [],
       "role": "write"
     },
     "default": {
       "when": "Routine feature work, daily iteration, API integration",
-      "cmd": "codex",
-      "model": "gpt-6.2-astra",
+      "cmd": "claude",
+      "model": "<your-claude-model>",
       "effort": "medium",
       "args": [],
       "role": "write"
     },
     "review": {
       "when": "Independent read-only code and design review",
-      "cmd": "codex",
-      "model": "gpt-6.2-astra",
-      "effort": "high",
+      "cmd": "agy",
+      "model": "<your-agy-model>",
       "args": [],
       "role": "review"
     }
@@ -167,7 +166,7 @@ The board highlights four clear states:
 
 ### 1. Local Compute & Permission Tiers (`~/.config/herdr-lead/workers.json`)
 
-`workers.json` controls which CLI, model, reasoning effort, and permission level each tier uses:
+`workers.json` controls which CLI, model, reasoning effort, and permission level each tier uses. Four default tiers are included out of the box—**all of them can be edited, and you can add your own custom tiers**:
 
 | Tier | Role | Typical Use |
 | --- | --- | --- |
@@ -176,10 +175,11 @@ The board highlights four clear states:
 | `deep` | `write` | Hard debugging, concurrency/security boundaries, architecture |
 | `review` | `review` (read-only) | Independent code review, cross-module investigation, root-cause analysis |
 
-- Swap CLIs by changing `cmd` and `model` in any tier (e.g., `claude` with a Claude model, or `agy` with a Gemini model).
-- Override a single task without editing config:
+- **Edit or add custom tiers**: `~/.config/herdr-lead/workers.json` merges on top of the bundled defaults—you can **add any custom tier name** under `tiers` (`cmd` and `when` required; `role` defaults to `"write"`, and permissions depend on `role`, not the tier name), override any default tier's `cmd`, `model`, `effort`, `args`, `env`, `when`, or `role` (set `"model": null` or `"effort": null` to clear an inherited default), and update `defaultTier` or `defaultPlacement`. Note that the four built-in tier names remain inherited as defaults (they can be overridden, but removing them from your user file does not delete them). To use a custom tier with a team duty, include its name in that duty's `tier` or `allowedTiers` in `.herdr/team.json`.
+- **Swap CLIs and models**: change `cmd` and `model` in any tier (for example, `claude`, `agy`, `codex`, or another CLI).
+- **Override a single task**: pass `--tier`, `--model`, or `--effort` without editing config:
   ```sh
-  herdr-lead spawn --tier default --model gpt-6.2-astra --effort medium --task "Check pagination fields" --dry-run
+  herdr-lead spawn --tier default --model <your-model-id> --effort medium --task "Check pagination fields" --dry-run
   ```
 - **Sandboxes & approvals**: Codex write tiers automatically add `--no-daemon -s workspace-write -a never`, while review tiers add `--no-daemon -s read-only -a never`. For trusted local repos that need unrestricted filesystem access, add `["-s", "danger-full-access"]` or `["--yolo"]` to a write tier's `args`; for `agy` / `claude`, `["--dangerously-skip-permissions"]` skips approval prompts (filesystem sandboxing remains governed by each CLI). **Keep `review` read-only.**
 
@@ -340,7 +340,7 @@ herdr-lead uninstall
 ## Technical Reference & Advanced Details
 
 <details>
-<summary>Expand: Local MCP wiring, split layouts, CLI support tiers, subagent lockout, and stronger isolation</summary>
+<summary>Expand: Local MCP wiring, split layouts, CLI launch flags, subagent lockout, and stronger isolation</summary>
 
 ### 1. Local MCP Wiring by Lead CLI
 
@@ -362,13 +362,13 @@ In default `pane` placement, spawning a Worker automatically rebalances the acti
 - **4 panes**: 2×2 grid with Lead at top-left;
 - **5+ panes**: Lead anchored at top-left, remaining panes arranged in balanced rows (5: 2+3, 6: 2×3, 9: 3×3).
 
-### 3. CLI Support Tiers & Subagent Lockout
+### 3. CLI Launch Flag Injection & Subagent Lockout
 
-| Tier | Worker CLI | Scope |
+| Integration | Worker CLI | Launch Flag Behavior |
 | --- | --- | --- |
-| Tier 1 · Full Loop | Codex | Preferred for unattended local development and read-only reviews; auto-injects `-s workspace-write` / `-s read-only` and `-a never`. |
-| Tier 2 · Conditional | Antigravity, Claude Code | Auto-injects `--mode accept-edits` / `--mode plan` (`agy`) and `--permission-mode acceptEdits` / `--permission-mode plan` (`claude`); runtime approval prompts still depend on client policies. |
-| Tier 3 · Manual | OpenCode, Cursor, Hermes, Qoder | Configure a tier in `~/.config/herdr-lead/workers.json` for Worker use; to add a Lead menu entry, copy the closest item in `agents.json` and preview with `./bin/herdr-lead.mjs install --agents <key> --dry-run`. |
+| Sandbox & approval flags | Codex | Auto-injects `-s workspace-write` / `-s read-only` and `-a never` based on `write` / `review` role. |
+| Permission-mode flags | Antigravity, Claude Code | Auto-injects `--mode accept-edits` / `--mode plan` (`agy`) and `--permission-mode acceptEdits` / `--permission-mode plan` (`claude`); runtime approval prompts depend on client policies. |
+| Custom config | OpenCode, Cursor, Hermes, Qoder | Configure a tier in `~/.config/herdr-lead/workers.json` for Worker use; to add a Lead menu entry, copy the closest item in `agents.json` and preview with `./bin/herdr-lead.mjs install --agents <key> --dry-run`. |
 
 Bundled Worker tiers leave `args` empty by default, and skill-backed turns automatically prepend a single-agent instruction. To enforce subagent lockout at runtime (so `subagent_lockout` reports `disabled`), add these flags to tier `args` in `~/.config/herdr-lead/workers.json`:
 - **Codex**: `-c features.multi_agent=false -c features.multi_agent_v2=false`

@@ -10,7 +10,7 @@
 
 - **主理人与执行者隔离**：主理人运行在独立工作区 `~/.config/herdr-lead/workspace`，专注拆解任务、派工与验收；Worker 直接在你的业务仓库中干活，两者规则互不污染，长会话 `/compact` 或重启后也不会丢失身份。
 - **角色分工与权限护栏**：内置 `coder`（可写）、`reviewer`（只读审查）、`pm`（只读调研）三类岗位；审查与调研默认以只读模式启动（Codex 为文件系统只读沙箱，Antigravity / Claude 为 `plan` 模式），显式要求写权限的任务或可写 Skill 会先核验启动参数再派发。
-- **跨 CLI 自由组合**：支持 Antigravity (`agy`)、Codex (`codex`)、Claude Code (`claude`) 等多个 CLI 混编（如 Gemini 当主理人，Codex 负责开发与独立审查），每个 Worker 都运行在随时可查看、可接管的持久化 Herdr 终端里。
+- **跨 CLI 自由组合**：支持 Antigravity (`agy`)、Codex (`codex`)、Claude Code (`claude`) 等多个 CLI 混编；主理人与各 Worker 可自由搭配（例如全流程使用同一个 CLI，或按岗位混用如 `agy`、`claude`、`codex` 分别承担主理、开发与审查），每个 Worker 都运行在随时可查看、可接管的持久化 Herdr 终端里。
 - **配额与单 Agent 管控**：通过项目级 `.herdr/team.json` 控制本队岗位名额和当前 Space 的存活 Worker 上限，满额时 `spawn` 拦截新建并提示复用空闲窗口；带 Skill 派单时自动附加单 Agent 指令，并可在 `workers.json` 中配置运行时防派生开关。
 - **内置 Team Board 实时看板**：一键随 `install` 同步到 Herdr Desktop，展示主理人、各岗位成员、模型像素头像与 `WORKING` / `BLOCKED` / `✓ DONE` / `IDLE` 实时状态，点击卡片直达对应终端。
 - **可组装的本地 Skill 机制**：支持在 `~/.config/herdr-lead/skills.json` 登记并通过 `skills/<id>/SKILL.md` 加载自定义技能，按轮次内联注入给 Worker，支持写权限拦截与可选 SHA-256 校验。
@@ -44,7 +44,7 @@ flowchart LR
 
 - **Node.js `>= 20.0.0`**（本项目零第三方运行时依赖，**无需运行 `npm install`**）
 - 已安装 **Herdr Desktop（`herdr-app`）** 与 **herdr-core（`hc`）**
-- 至少安装并登录了一个编码 CLI（推荐组合：主理人用 `agy` / `claude` / `codex`，干活的 Worker 优先用 `codex`）
+- 至少安装并登录了一个编程 CLI（例如 `agy`、`claude`、`codex` 等；主理人和 Worker 可用同一个 CLI，也可自由搭配，例如 `claude` + `codex`、`agy` + `claude` 等）
 - 确认 `~/.local/bin` 已加入 `PATH`（如果没有，下面安装时加 `--bin-dir <你的 PATH 目录>`）
 
 ### 第 1 步：克隆并一键安装
@@ -74,7 +74,7 @@ cd herdr-lead
 herdr-lead workers
 ```
 
-然后打开 `~/.config/herdr-lead/workers.json`，把各档位的 `cmd`、`model`、`effort` 改成你本机 CLI 实际支持的模型即可。例如调整默认开发档和审查档：
+然后打开 `~/.config/herdr-lead/workers.json`，把各档位的 `cmd`、`model`、`effort` 改成你本机 CLI 实际支持的模型即可（下面以多 CLI 混配为例，你也可以把所有档位都设成同一个 CLI）：
 
 ```json
 {
@@ -84,24 +84,23 @@ herdr-lead workers
     "fast": {
       "when": "改文案、查日志、小修小补、单文件测试",
       "cmd": "codex",
-      "model": "gpt-6.2-sol",
+      "model": "<your-codex-model>",
       "effort": "low",
       "args": [],
       "role": "write"
     },
     "default": {
       "when": "常规功能开发、日常迭代、接口联调",
-      "cmd": "codex",
-      "model": "gpt-6.2-astra",
+      "cmd": "claude",
+      "model": "<your-claude-model>",
       "effort": "medium",
       "args": [],
       "role": "write"
     },
     "review": {
       "when": "只读代码审查、架构评审，不修改仓库",
-      "cmd": "codex",
-      "model": "gpt-6.2-astra",
-      "effort": "high",
+      "cmd": "agy",
+      "model": "<your-agy-model>",
       "args": [],
       "role": "review"
     }
@@ -167,7 +166,7 @@ herdr-lead workers
 
 ### 1. 本机算力档位（`~/.config/herdr-lead/workers.json`）
 
-`workers.json` 决定“什么难度的活，用哪个 CLI、哪个模型、给多大权限”。内置 4 个档位：
+`workers.json` 决定“什么难度的活，用哪个 CLI、哪个模型、给多大权限”。默认内置 4 个基础档位，**全部支持自由编辑，也可以按需新增自定义档位**：
 
 | 档位 | 权限 (`role`) | 默认用途 |
 | --- | --- | --- |
@@ -176,10 +175,11 @@ herdr-lead workers
 | `deep` | `write`（可写） | 复杂排障、并发或安全边界、架构实现 |
 | `review` | `review`（只读） | 独立代码审查、跨模块只读调查与根因分析 |
 
-- 换 CLI 只需改对应档位的 `cmd` 和 `model`（如 `claude` 配 Claude 模型、`agy` 配 Gemini 模型）。
-- 单次任务临时升档或换模型，不用改配置文件：
+- **自由编辑与新增档位**：`~/.config/herdr-lead/workers.json` 会与内置配置合并——你可以在 `tiers` 下**自由新增任意自定义档位名**（必填 `cmd` 和 `when`，`role` 默认为 `write`，权限只看 `role` 不看档位名），也可以覆写 4 个默认档位的 `cmd`、`model`、`effort`、`args`、`env`、`when` 和 `role`（将 `model` 或 `effort` 设为 `null` 可清除继承的默认值），并按需修改 `defaultTier` 和 `defaultPlacement`；注意 4 个内置基础档位名会作为默认项保留（仅可覆写，不会因在用户配置中删除而消失）。若新增的档位要供团队岗位使用，将其加入 `.herdr/team.json` 对应岗位的 `tier` 或 `allowedTiers` 即可。
+- **切换 CLI 与模型**：换 CLI 只需改对应档位的 `cmd` 和 `model`（例如 `claude`、`agy`、`codex` 或其他 CLI）。
+- **单次任务临时覆写**：不用改配置文件即可临时指定档位、模型或推理强度：
   ```sh
-  herdr-lead spawn --tier default --model gpt-6.2-astra --effort medium --task "Check pagination fields" --dry-run
+  herdr-lead spawn --tier default --model <your-model-id> --effort medium --task "Check pagination fields" --dry-run
   ```
 - **沙箱与审批提醒**：Codex 写档默认带 `--no-daemon -s workspace-write -a never`，审查档默认带 `--no-daemon -s read-only -a never`（免交互弹窗）。若本机可信项目需放开写档沙箱，可在对应写档 `args` 中加 `["-s", "danger-full-access"]` 或 `["--yolo"]`；`agy` / `claude` 可加 `["--dangerously-skip-permissions"]` 跳过权限审批弹窗（文件系统沙箱仍由各自 CLI 策略控制）。**建议 `review` 档始终保持只读**。
 
@@ -340,7 +340,7 @@ herdr-lead uninstall
 ## 进阶原理与技术参考
 
 <details>
-<summary>点击展开：MCP 接入机制、同 Tab 分屏、CLI 适配分级、防套娃参数与强隔离部署</summary>
+<summary>点击展开：MCP 接入机制、同 Tab 分屏、CLI 启动参数适配、防套娃参数与强隔离部署</summary>
 
 ### 1. 本地 MCP 如何接入各主理人 CLI
 
@@ -362,13 +362,13 @@ herdr-lead uninstall
 - **4 格**：2×2 均分，Lead 在左上；
 - **5 格及以上**：Lead 始终锚定左上，其余按行均布（如 5 格上 2 下 3、6 格 2×3、9 格 3×3）。
 
-### 3. CLI 适配分级与防套娃参数
+### 3. CLI 启动参数适配与防套娃参数
 
-| 级别 | Worker CLI | 说明 |
+| 适配方式 | Worker CLI | 启动参数说明 |
 | --- | --- | --- |
-| Tier 1 · 优先闭环 | Codex | 优先用于无人值守本地开发与只读审查；自动按 `write` / `review` 注入 `-s workspace-write` / `-s read-only` 与 `-a never`。 |
-| Tier 2 · 有条件适配 | Antigravity、Claude Code | 自动按角色注入 `--mode accept-edits` / `--mode plan`（agy）与 `--permission-mode acceptEdits` / `--permission-mode plan`（claude）；具体命令审批策略随客户端版本决定。 |
-| Tier 3 · 手动接入 | OpenCode、Cursor、Hermes、Qoder 等 | 接入为 Worker 时在 `~/.config/herdr-lead/workers.json` 配置档位；接入为 Lead 入口时在 `agents.json` 复制相近条目并用 `./bin/herdr-lead.mjs install --agents <key> --dry-run` 预检。 |
+| 自动注入沙箱与审批参数 | Codex | 按 `write` / `review` 自动注入 `-s workspace-write` / `-s read-only` 与 `-a never`。 |
+| 自动注入权限模式参数 | Antigravity、Claude Code | 按角色自动注入 `--mode accept-edits` / `--mode plan`（`agy`）与 `--permission-mode acceptEdits` / `--permission-mode plan`（`claude`）；具体命令审批策略随客户端版本决定。 |
+| 自定义配置接入 | OpenCode、Cursor、Hermes、Qoder 等 | 接入为 Worker 时在 `~/.config/herdr-lead/workers.json` 配置档位；接入为 Lead 入口时在 `agents.json` 复制相近条目并用 `./bin/herdr-lead.mjs install --agents <key> --dry-run` 预检。 |
 
 内置 Worker 档位默认 `args` 为空，带 Skill 派单时会自动附加单 Agent 指令；如需在运行时硬关闭子 Agent 派生（使审计字段 `subagent_lockout` 报告 `disabled`），可在 `~/.config/herdr-lead/workers.json` 对应档位的 `args` 中配置：
 - **Codex**：`-c features.multi_agent=false -c features.multi_agent_v2=false`
