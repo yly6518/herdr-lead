@@ -1,46 +1,50 @@
 # herdr-lead
 
-在 Herdr Desktop 的项目 Space 发出一个本地开发任务，就可以离开终端。v0.2.0-alpha.1 的 Lead 负责派工、等待、收取审查结论，并让原 Worker 修复和复测。目标是在已授权的项目范围内连续完成这些步骤，只在有可验收成果、真实设计分歧或不可恢复的阻塞时通知你。
+English | [简体中文](README.zh-CN.md)
 
-高影响操作按已有授权处理。未经授权的 push、合入主分支、部署、对外发消息、删除持久数据或向项目外写入任务产物，由 Lead 在执行前一次说明影响并请示。整套编排可在一台电脑上运行，无需内网服务器；启动器使用 Node.js，无第三方运行时依赖。
+Give the Lead a local development task in a Herdr Desktop project Space, then step away from the terminal. In v0.2.0-alpha.1, the Lead assigns work, waits for results, collects review findings, and sends fixes and retests back to the original Worker. The goal is to run this sequence continuously within the authorized project scope and contact you only when there is a result ready to review, a real design decision to resolve, or a blocker it cannot recover from.
 
-## 为什么单独开一个工作区
+High-impact operations follow the authorization already granted. If a push, merge into the main branch, deployment, external message, persistent data deletion, or write of task artifacts outside the project requires authorization, the Lead explains the impact and asks for approval in a single request before proceeding. The whole workflow runs on one computer without an intranet server. The launcher uses Node.js and has no third-party runtime dependencies.
 
-聊天里的一句“你是主理人”会随 `/compact` 被摘要，新会话也没有这段对话。把同一句话写进业务仓库的 `AGENTS.md`，又会让从该仓库启动的每个 Worker 都读到派工指令。herdr-lead 把角色写进独立工作区的规则文件。支持项目规则的 CLI 在新会话中可以重新加载，压缩后也能从原文件恢复。Claude Code 通过单行 `@AGENTS.md` 导入同一份规则。
+## Why a separate workspace
 
-Antigravity 路径使用默认 `agy` 加载工作区规则，省去 `--agent` 自定义角色。项目使用经验以默认用量为 **1×**，自定义 Agent 曾出现约 **4×** 的配额消耗；实际用量取决于模型、账号和服务端策略。Codex 和 Claude Code 同样走各自的标准 CLI 会话，按各自的套餐计量。
+A chat instruction such as “you are the Lead” gets summarized by `/compact` and is absent from new sessions. Putting that instruction in the project's `AGENTS.md` would give dispatch instructions to every Worker launched from the repository. herdr-lead puts the role in the rules file of a separate workspace. CLIs that support project rules can reload it in new sessions and recover it from the original file after compaction. Claude Code imports the same rules through a one-line `@AGENTS.md` reference.
+
+Antigravity loads workspace rules through the default `agy` session and requires no custom `--agent` role. Taking default usage as **1×**, project experience has seen custom Agents consume about **4×** the quota. Actual usage depends on the model, account, and server-side policy. Codex and Claude Code likewise use their standard CLI sessions and are metered under their respective plans.
 
 ```mermaid
 flowchart LR
-    U["Herdr Desktop ＋ / hc run"] --> L
+    U["Herdr Desktop + / hc run"] --> L
     subgraph Lead["Lead Workspace"]
-        L["默认 CLI 会话"]
-        R["AGENTS.md · 调度手册 · notes/"] --> L
+        L["Default CLI session"]
+        R["AGENTS.md · Dispatch handbook · notes/"] --> L
     end
     subgraph Project["Target Project + Workers"]
-        P["业务代码与项目规则"]
-        W["Worker · 目标仓库或 worktree"]
-        W -->|修改并测试| P
+        P["Project code and rules"]
+        W["Worker · Target repository or worktree"]
+        W -->|"Edit and test"| P
     end
-    L -->|读取上下文| P
-    L -->|MCP 派工或返修| W
-    L -->|wait 等状态 · read 取本轮输出| W
+    L -->|"Read context"| P
+    L -->|"Assign work or request fixes via MCP"| W
+    L -->|"wait for status · read the current round's output"| W
 ```
 
-启动器先将调用目录（或 `--target`）保存到 `HERDR_TARGET_DIR`，再切换到 `~/.config/herdr-lead/workspace`，设置 `HERDR_ROLE=lead`、`HERDR_LEAD_WORKSPACE` 和 `HERDR_LEAD_AGENT`。Worker 直接从业务目录启动，通常只加载业务侧项目规则。同一系统账号的文件权限、用户级 skills 和 hc 控制权仍然共享。
+The launcher saves the invocation directory or `--target` in `HERDR_TARGET_DIR`, then switches to `~/.config/herdr-lead/workspace` and sets `HERDR_ROLE=lead`, `HERDR_LEAD_WORKSPACE`, and `HERDR_LEAD_AGENT`. Workers start directly in the project directory and usually load only that project's rules. File permissions, user-level skills, and control through hc remain shared under the same OS account.
 
-在提供 `HC_TERMINAL_ID` 的 Herdr 终端里，启动器会在 Lead 启动前设置 `herdr.role=lead`、`herdr.lead_agent`、`herdr.lead_cli`、`herdr.lead_target` 和唯一的 `herdr.lead_session`。最后一个生效的显式模型来自 Agent 配置或 CLI 参数，同时写入 `HERDR_LEAD_MODEL` 和 `herdr.lead_model`。退出或启动报错时，启动器会核对会话标签，再恢复外层 Lead 的标签或清除本次标签。若重试后仍无法读取会话归属，启动器会保留当时的标签。
+In a Herdr terminal that provides `HC_TERMINAL_ID`, the launcher sets `herdr.role=lead`, `herdr.lead_agent`, `herdr.lead_cli`, `herdr.lead_target`, and a unique `herdr.lead_session` before starting the Lead. The last effective explicit model comes from the Agent configuration or CLI arguments and is written to both `HERDR_LEAD_MODEL` and `herdr.lead_model`. On exit or launch failure, the launcher checks the session label before restoring the outer Lead's labels or clearing the current session's labels. If ownership still cannot be read after retries, it leaves the labels as they are.
 
-Codex Lead 默认以 `--no-daemon -s workspace-write` 在 Lead 工作区启动。启动器默认只将 Lead 工作区作为项目可写根，交接笔记写入该工作区的 `notes/`。`$HERDR_TARGET_DIR` 只传递业务目录路径，业务目录位于沙箱可写根之外时保持只读。Codex 的 `--add-dir` 用于显式增加可写根。agy 和 Claude Code 的默认配置通过 `--add-dir` 接入业务目录，访问范围由各自的 CLI 决定。
+Codex Lead starts in the Lead workspace with `--no-daemon -s workspace-write` by default. The launcher uses only the Lead workspace as a writable project root, with handoff notes stored in its `notes/` directory. `$HERDR_TARGET_DIR` supplies the target path. The project remains read-only when it lies outside the sandbox's writable roots. Use Codex's `--add-dir` to explicitly add a writable root. The default agy and Claude Code configurations use `--add-dir` to include the project directory, with access governed by each CLI.
 
-用 `herdr-lead codex -- -s read-only` 可以把本次 Lead 会话改为只读。用 `herdr-lead codex -- resume` 恢复会话时，沙箱权限由 Codex 处理，启动器继续传入 Lead MCP 配置。使用内置 `codex` 入口时，若本机 `~/.config/herdr-lead/agents.json` 仍使用旧版出厂参数 `["--no-daemon", "--add-dir", "{target_dir}"]`，启动器会在运行时将这组参数映射为 `["--no-daemon"]`。
+Use `herdr-lead codex -- -s read-only` for a read-only Lead session. When resuming with `herdr-lead codex -- resume`, Codex handles sandbox permissions and the launcher still supplies the Lead MCP configuration. For the bundled `codex` entry, if the local `~/.config/herdr-lead/agents.json` still uses the old factory arguments `["--no-daemon", "--add-dir", "{target_dir}"]`, the launcher maps them to `["--no-daemon"]` at runtime.
 
-## 快速开始
+## Quick Start
 
-准备 Node.js、Herdr Desktop（herdr-app）、可用的 herdr-core / `hc`，以及至少一个已登录的 Agent CLI。复制本仓库的克隆地址，在终端执行：
+You need Node.js `>= 20.0.0`, Herdr Desktop (herdr-app), a working herdr-core / `hc` setup, and at least one signed-in Agent CLI. There are no third-party runtime dependencies, so `npm install` is unnecessary.
+
+Make sure `~/.local/bin` is on your `PATH`, or use `--bin-dir <dir>` during installation to select a different directory already on your `PATH`. Copy this repository's clone URL and paste it when the terminal prompts for it.
 
 ```sh
-printf '本仓库的克隆地址：'
+printf 'Repository clone URL: '
 read -r kit_url
 git clone "$kit_url" herdr-lead
 cd herdr-lead
@@ -49,78 +53,100 @@ cd herdr-lead
 ./bin/herdr-lead.mjs install
 ```
 
-`herdr-lead install` 默认将内置 `mods/` 同步到 `~/.config/herdr-app/mods/`，跳过 `RECIPE.md`、`preview.png` 和 `.DS_Store`。`~/.config/herdr-lead/installed-mods.json` 按解析后的实际部署路径记录 SHA-256。切换 `HERDR_APP_HOME` 后，各部署目录独立更新和卸载。旧版平铺清单仅用于默认部署目录。升级会更新或清理内容未改动的受管文件，移除整个内置 `mods/` 目录时同样清理。使用 `--force` 可覆盖同名文件，使用 `--dry-run` 可预览改动。
+The model names in the default `workers.json` must match your CLI and subscription channel. Before assigning your first task, run `herdr-lead workers` in a regular terminal to check the tiers and models, then adjust `~/.config/herdr-lead/workers.json` as needed. To specify a Lead model, you can also edit `agents.json` in the same directory. Run `herdr-lead spawn --dry-run` in the Lead terminal in Herdr to preview the launch arguments. For the same preview from a regular terminal, pass `--space <space-id> --tab <tab-id>` explicitly.
 
-在 Herdr Desktop 打开**业务项目**对应的 Space，点击 **＋**，选择已注册的 Lead 入口。安装器负责更新 `~/.config/herdr-app/programs.json`。若从终端启动，可先预览相同目标，再在真正的项目路径下启动：
+By default, `herdr-lead install` syncs the bundled `mods/` into `~/.config/herdr-app/mods/`. It skips `RECIPE.md`, `preview.png`, `.DS_Store`, and the private top-level `assets/` directory in each Mod. `~/.config/herdr-lead/installed-mods.json` records SHA-256 hashes by resolved deployment path. With `HERDR_APP_HOME` set to a different location, each deployment is updated and uninstalled independently. The legacy flat manifest applies only to the default deployment. Upgrades update or remove managed files whose contents are unchanged. The same cleanup applies if the entire bundled `mods/` directory is removed. Use `--force` to overwrite files with the same names and `--dry-run` to preview changes.
+
+### Opening Team Board
+
+In the Herdr Desktop command palette, run **Open Team State Overlay** to open the board as an overlay.
+
+For a persistent right sidebar, copy a layout whose top-level `type` is `"row"`. For example, copy the built-in `main.json` to `~/.config/herdr-app/layouts/team.json`. Append the block below to the copy's top-level `children` array. Switch to that layout, then use **Toggle Team State Sidebar** in the command palette to show or hide the sidebar.
+
+```json
+{
+  "id": "team-sidebar",
+  "type": "block",
+  "size": { "px": 300 },
+  "min": 220,
+  "max": 460,
+  "background": "chrome",
+  "content": { "mod": "team-board" }
+}
+```
+
+### Launching a Lead
+
+In Herdr Desktop, open the Space for the **target project**, click **+**, and select a registered Lead entry. The installer updates `~/.config/herdr-app/programs.json`. To launch from a terminal, preview the same target first, then launch from the actual project path.
 
 ```sh
 herdr-lead agy --target /path/to/project --dry-run
 hc run --cwd /path/to/project -- herdr-lead agy
 ```
 
-打开会话后让 Lead 报出角色、当前目录和目标目录。当前目录应是 Lead 工作区，目标目录应是所选业务项目。使用其他 CLI 时，额外确认它能读取工作区规则和目标目录。
+Once the session opens, ask the Lead to report its role, current directory, and target directory. The current directory should be the Lead workspace and the target directory should be the selected project. With another CLI, also confirm that it can read the workspace rules and the target directory.
 
-## 接入 Lead 的本地 MCP
+## Local MCP
 
-默认仅限 Lead 会话。`herdr-lead mcp` 通过本地标准输入输出连接客户端；只有 `HERDR_ROLE=lead` 时才提供编排工具。普通会话或 Worker 即使连接成功，看到的也是空工具列表，直接调用也会被拒绝。`--allow-non-lead` 仅供显式调试。
+Local MCP is restricted to Lead sessions by default. `herdr-lead mcp` connects to its client over local standard input and output and exposes orchestration tools only when `HERDR_ROLE=lead`. Ordinary sessions and Workers can connect, but receive an empty tool list and cannot call the tools directly. Use `--allow-non-lead` only for explicit debugging.
 
-| Lead CLI | 接入方式 |
+| Lead CLI | Integration |
 | --- | --- |
-| Antigravity | 安装选中 `agy` 时，`herdr-lead install` 默认将 `herdr-lead` 条目合并到 `~/.gemini/config/mcp_config.json`，保留其他 MCP 服务器。7 个工具均设为 `eager: true`，长等待使用 `timeoutSeconds: 600`。沿用默认 agy 会话，不注册自定义 Agent。 |
-| Claude Code | 自动读取 Lead 工作区根目录的 `.mcp.json`。 |
-| Codex | `herdr-lead codex` 通过 `-c` 将 MCP 配置传给本次 Lead 会话，透传 Lead 环境变量，并设置 `tool_timeout_sec=600`。无需手动运行 `codex mcp add`，启动器不会写入全局 `~/.codex/config.toml`；Codex Worker 不继承这份会话配置。 |
+| Antigravity | When `agy` is selected for installation, `herdr-lead install` merges a `herdr-lead` entry into `~/.gemini/config/mcp_config.json` by default and preserves other MCP servers. All seven tools use `eager: true`, and long waits use `timeoutSeconds: 600`. The integration uses the default agy session without registering a custom Agent. |
+| Claude Code | Reads `.mcp.json` from the root of the Lead workspace automatically. |
+| Codex | `herdr-lead codex` passes MCP configuration into the current Lead session with `-c`, forwards the Lead environment variables, and sets `tool_timeout_sec=600`. No manual `codex mcp add` is needed. The launcher leaves the global `~/.codex/config.toml` intact, and Codex Workers do not inherit this session configuration. |
 
-交互式 Antigravity 在启动时就加载全局 MCP，因此新建和恢复的 Lead 会话在第一轮即可使用编排工具。运行 `herdr-lead uninstall` 会移除安装器添加的全局条目。
+Interactive Antigravity loads global MCP servers at startup, so new and resumed Lead sessions can use orchestration tools on the first turn. `herdr-lead uninstall` removes the global entry added by the installer.
 
-若只想在 Lead 工作区启用 MCP，运行 `herdr-lead install --no-agy-global-mcp`，改用该工作区的 `.agents/mcp_config.json`。交互模式下，这种连接通常在发出第一条消息后才就绪。从旧版升级时，`herdr-lead install` 会自动清理内容未改动的旧版插件目录 `.agents/plugins/herdr-lead/`。
+To enable MCP only in the Lead workspace, run `herdr-lead install --no-agy-global-mcp` to use the workspace's `.agents/mcp_config.json`. In interactive mode, this connection usually becomes ready after the first message is sent. On upgrade, `herdr-lead install` automatically removes the old `.agents/plugins/herdr-lead/` plugin directory if its contents are unchanged.
 
-**恢复旧会话。** 运行 `herdr-lead agy --target /path/to/project -- --resume <id>`，将 `<id>` 替换为实际会话 ID。默认安装下，第一轮即可调用 `herdr_get_lead_context` 核对目标项目并派工。若安装时选了 `--no-agy-global-mcp`，先用一轮核验工作区和目标目录，确认工具可用后再派工。
+**Resuming a session.** Run `herdr-lead agy --target /path/to/project -- --resume <id>`, replacing `<id>` with the actual session ID. With the default installation, the Lead can call `herdr_get_lead_context` on the first turn to verify the target project and assign work. If you installed with `--no-agy-global-mcp`, use the first turn to verify the workspace and target directory, then assign work once the tools are available.
 
-七个工具的控制范围限于当前 Space。Lead 用 `herdr_get_lead_context` 核对环境，`herdr_list_workers` 查候选，`herdr_spawn_worker` 新建；用 `herdr_wait_workers` 等事件、`herdr_read_worker` 读回本轮输出、`herdr_send_worker` 交办返修、`herdr_interrupt_worker` 执行中断。默认 pane 保留 parent 并带 `--outlive-parent --no-notify`，同时沿用 Space 和 Tab 标签，Worker 在当前 Tab 拆出可见分屏。
+The seven tools operate only in the current Space. The Lead uses `herdr_get_lead_context` to check the environment, `herdr_list_workers` to find candidates, and `herdr_spawn_worker` to start a Worker. It uses `herdr_wait_workers` to wait for events, `herdr_read_worker` to collect the current round's output, `herdr_send_worker` to request fixes, and `herdr_interrupt_worker` to interrupt work. The default pane placement retains the parent and uses `--outlive-parent --no-notify`. It keeps the Space and Tab labels and opens the Worker in a visible split in the current Tab.
 
-Worker 在终端完成本轮总结即可结束回合。编码总结列改动、测试命令和退出码；独立审查给出“通过／需返修／需决定”及文件行号。Lead 收到 done 后仍需读取输出、核对实际差异，并在返修后复审新版本。
+A Worker can end its turn after writing a summary in the terminal. Coding summaries list changes, test commands, and exit codes. Independent reviews report “pass”, “changes required”, or “decision needed”, with file and line references. After receiving done, the Lead still reads the output, checks the actual diff, and reviews the new version after fixes.
 
-## 同 Tab 分屏
+## Same-tab split layout
 
-默认 `pane` 模式下，`herdr-lead spawn` 和 `herdr_spawn_worker` 启动 Worker 后，会通过 herdr-core 的 herdr-app 布局文档重排当前 Tab，保留键盘焦点。下表的窗格数包含 Lead。
+In the default `pane` mode, after `herdr-lead spawn` or `herdr_spawn_worker` starts a Worker, herdr-core uses the herdr-app layout document to rearrange the current Tab while preserving keyboard focus. The pane counts include the Lead.
 
-| 窗格数 | 布局 |
+| Panes | Layout |
 | --- | --- |
-| 2 | Lead 在左，Worker 在右，各占一半。 |
-| 3 | Lead 占左半屏，两个 Worker 在右半屏上下均分。 |
-| 4 | 2×2 均分，Lead 在左上，占四分之一。 |
-| 5 个及以上 | Lead 始终在左上，其余窗格分行排布。5 格上 2 下 3，6 格为 2 行 3 列，9 格为 3 行 3 列。 |
+| 2 | Lead on the left and Worker on the right, each taking half. |
+| 3 | Lead takes the left half, with two Workers stacked on the right. |
+| 4 | Equal 2×2 grid, with the Lead in the upper-left quarter. |
+| 5 or more | The Lead stays in the upper left and the remaining panes are arranged in rows. Five panes use two above and three below, six use two rows of three, and nine use three rows of three. |
 
-需要手动整理时运行 `herdr-lead rebalance`。若桌面布局文档不可用或自动重排出错，会静默沿用 Herdr 默认布局。
+Run `herdr-lead rebalance` to rearrange panes manually. If the Desktop layout document is unavailable or automatic rearrangement fails, Herdr keeps its default layout without reporting an error.
 
-## 命令
+## Commands
 
-| 命令 | 用途 |
+| Command | Purpose |
 | --- | --- |
-| `herdr-lead list` | 查看配置中的 Agent key。 |
-| `herdr-lead install [--agents a,b] [--all] [--no-agy-global-mcp] [--force] [--dry-run]` | 安装工作区、启动入口并注册 Desktop 菜单。用 `--agents agy,codex` 指定子集，或用 `--all` 选择全部配置。加 `--force` 前先预览覆盖范围。 |
-| `herdr-lead <agent-key> [--target <dir>] [--dry-run] [-- <extra-args...>]` | 从当前或指定项目启动 Lead，`--` 后的参数传给该 CLI。 |
-| `herdr-lead workers [--json]` | 查看 Worker 档位与配置；`--json` 供脚本读取。 |
-| `herdr-lead skills [--json]` | 校验并列出本机登记的技能。 |
-| `herdr-lead team [init] [--cwd <dir>] [--force] [--json]` | 查看生效编制，或在指定目录初始化项目模板。 |
-| `herdr-lead spawn [--duty <name>] [--tier <tier>] [--model <m>] [--effort <e>] [--place <place>] [--cwd <dir>] [--space <id>] [--tab <id>] [--task <text>] [--skill <id>] [--dry-run] [-- <extra-args...>]` | 在目标项目启动 Worker。默认档为 `default`，默认位置为 `pane`，另支持 `tab`、`peek`。省略 `--task` 可启动待机 Worker。 |
-| `herdr-lead rebalance [--lead <id>] [--space <id>] [--tab <id>] [--json]` | 手动将当前 Tab 的窗格重排为平衡网格。 |
-| `herdr-lead wait` | 等待 Worker 状态变化或用户新消息；收到事件后读取对应轮次。 |
-| `herdr-lead read` | 读取指定 Worker 的终端输出。 |
-| `herdr-lead send <terminal> <text> [--skill <id>] [--cwd <dir>] [--require-write]` | 由 Lead 向指定 Worker 投递任务或返修要求。 |
-| `herdr-lead interrupt` | 中断指定 Worker 当前执行的任务。 |
-| `herdr-lead mcp [--allow-non-lead]` | 启动供 Lead 客户端连接的本地 MCP 服务。 |
-| `herdr-lead uninstall [--dry-run]` | 预览或执行卸载。 |
+| `herdr-lead list` | List configured Agent keys. |
+| `herdr-lead install [--agents a,b] [--all] [--no-agy-global-mcp] [--force] [--dry-run]` | Install the workspace and launcher and register Desktop menu entries. Use `--agents agy,codex` to select a subset or `--all` to select all configured entries. Preview what will be overwritten before using `--force`. |
+| `herdr-lead <agent-key> [--target <dir>] [--dry-run] [-- <extra-args...>]` | Launch a Lead from the current or specified project and pass arguments after `--` to its CLI. |
+| `herdr-lead workers [--json]` | Show Worker tiers and configuration. Use `--json` for scripts. |
+| `herdr-lead skills [--json]` | Validate and list locally registered skills. |
+| `herdr-lead team [init] [--cwd <dir>] [--force] [--json]` | Show the effective team roster or initialize the project template in the specified directory. |
+| `herdr-lead spawn [--duty <name>] [--tier <tier>] [--model <m>] [--effort <e>] [--place <place>] [--cwd <dir>] [--space <id>] [--tab <id>] [--task <text>] [--skill <id>] [--dry-run] [-- <extra-args...>]` | Start a Worker in the target project. The tier defaults to `default` and placement defaults to `pane`, with `tab` and `peek` also supported. Omit `--task` to start an idle Worker. |
+| `herdr-lead rebalance [--lead <id>] [--space <id>] [--tab <id>] [--json]` | Manually rearrange the current Tab's panes into a balanced grid. |
+| `herdr-lead wait` | Wait for a Worker status change or a new user message. Read the corresponding round after receiving an event. |
+| `herdr-lead read` | Read terminal output from the specified Worker. |
+| `herdr-lead send <terminal> <text> [--skill <id>] [--cwd <dir>] [--require-write]` | Send a task or request fixes from the Lead to a specified Worker. |
+| `herdr-lead interrupt` | Interrupt the specified Worker during its current task. |
+| `herdr-lead mcp [--allow-non-lead]` | Start the local MCP server for Lead clients. |
+| `herdr-lead uninstall [--dry-run]` | Preview or perform uninstallation. |
 
-## 定制规则与 Agent
+## Customizing rules and Agents
 
-编辑已安装的 `~/.config/herdr-lead/workspace/AGENTS.md` 即可调整主理人习惯，普通重复安装会保留已有规则。共用开发约定放进业务仓库的规则文件；主理人私有交接记录放在 Lead 工作区的 `notes/`。
+Edit the installed `~/.config/herdr-lead/workspace/AGENTS.md` to change how the Lead works. Reinstalling normally preserves existing rules. Put shared development conventions in the project's rules files and keep private Lead handoff notes in the Lead workspace's `notes/` directory.
 
-要接入 Hermes、OpenCode、Cursor、Qoder 或其他 CLI，打开仓库的 `agents.json`，复制最接近的一项，沿用同一结构，设置唯一 key、实际可执行文件和该 CLI 支持的参数。以该 CLI 的 `--help` 核对额外目录选项与规则文件支持。更新后运行 `./bin/herdr-lead.mjs list`，再用 `./bin/herdr-lead.mjs install --agents <key> --dry-run` 预览并安装，最后用新 key 预览启动参数。如果该 CLI 要求其他规则入口，按其约定在 Lead 工作区引用现有的 `AGENTS.md`。
+To integrate Hermes, OpenCode, Cursor, Qoder, or another CLI, open the repository's `agents.json` and copy the closest entry. Keep the structure and set a unique key, the actual executable, and arguments supported by that CLI. Check its `--help` for extra-directory options and rules-file support. After editing, run `./bin/herdr-lead.mjs list`, then preview with `./bin/herdr-lead.mjs install --agents <key> --dry-run` and install. Finally, use the new key to preview its launch arguments. If the CLI requires a different rules entry point, reference the existing `AGENTS.md` from the Lead workspace using that CLI's convention.
 
-## 定制主理人模型与 Worker 档位
+## Customizing Lead models and Worker tiers
 
-**主理人模型。** 随附的 `agents.json` 默认省略可选字段 `model` 和 `effort`，由各 CLI 使用自身默认值。个人设置写入 `~/.config/herdr-lead/agents.json`。例如，为 agy 选择模型时，可将以下配置与已有的个人设置合并。启动参数沿用原配置。
+**Lead models.** The bundled `agents.json` omits the optional `model` and `effort` fields by default, so each CLI uses its own defaults. Set personal preferences in `~/.config/herdr-lead/agents.json`. For example, merge the following configuration into your existing settings to choose an agy model. Existing launch arguments still apply.
 
 ```json
 {
@@ -132,52 +158,52 @@ Worker 在终端完成本轮总结即可结束回合。编码总结列改动、�
 }
 ```
 
-agy 的部分模型 ID 已包含思考力度后缀，例如这里的 `-xhigh`。对于支持单独设置 `effort` 的 CLI，可按需补充该字段。在 `herdr-lead agy --dry-run` 中核对实际参数。选择模型仍使用默认 agy 会话，无需 `--agent`。
+Some agy model IDs include an effort suffix such as `-xhigh`. For CLIs that accept a separate `effort` setting, add that field as needed. Use `herdr-lead agy --dry-run` to check the actual arguments. Model selection still uses the default agy session without `--agent`.
 
-**Worker 档位。** 编辑 `~/.config/herdr-lead/workers.json` 可调整档位的 `role`、CLI、模型和 effort。角色决定写入权限，模型与推理力度决定用哪种配置执行任务。
+**Worker tiers.** Edit `~/.config/herdr-lead/workers.json` to change a tier's `role`, CLI, model, and effort. The role determines write access. The model and reasoning effort determine how the task is run.
 
-| 档位 | role | 默认 CLI / 模型 | effort | 使用场景 |
+| Tier | role | Default CLI / model | effort | Use case |
 | --- | --- | --- | --- | --- |
-| `fast` | `write` | codex / `gpt-6.2-sol` | low | 文案、日志、小修、单文件测试 |
-| `default` | `write` | codex / `gpt-6.2-sol` | max | 常规开发、日常迭代、接口联调 |
-| `deep` | `write` | codex / `gpt-6.2-astra` | high | 复杂修复、并发或安全边界实现、架构改动 |
-| `review` | `review` | codex / `gpt-6.2-astra` | high | 独立审查、跨模块只读调查与根因分析，输出结论与依据 |
+| `fast` | `write` | codex / `gpt-6.2-sol` | low | Copy, logs, small fixes, and single-file tests. |
+| `default` | `write` | codex / `gpt-6.2-sol` | max | Routine development, iterations, and integration. |
+| `deep` | `write` | codex / `gpt-6.2-astra` | high | Complex fixes, concurrency, changes to security boundaries, and architectural work. |
+| `review` | `review` | codex / `gpt-6.2-astra` | high | Independent review, cross-module read-only investigation, and root-cause analysis with findings and evidence. |
 
-Codex 写入角色自动注入 `--no-daemon -s workspace-write -a never`，在工作区沙箱内编辑、运行测试。审查角色注入 `--no-daemon -s read-only -a never`，由沙箱阻止对仓库的写入。两者都关闭运行时提权弹窗，超出沙箱的操作会失败，错误经 Lead 收取。只读审查可用 `git diff --no-ext-diff` 和 `git --no-optional-locks status` 查看差异与未跟踪文件。
+Codex write roles automatically receive `--no-daemon -s workspace-write -a never` and can edit and run tests in the workspace sandbox. Review roles receive `--no-daemon -s read-only -a never`, so the sandbox blocks repository writes. Both disable runtime elevation prompts. Operations outside the sandbox fail, and the Lead collects the errors. A read-only review can use `git diff --no-ext-diff` and `git --no-optional-locks status` to inspect changes and untracked files.
 
-Lead 优先复用当前 Space、目标项目或 worktree 中角色及配置匹配的空闲 Worker，有可用席位时按需新建。用户可指定模型或档位。启动时清除四个 Lead 专用环境变量，模型覆盖不会把只读角色改成写入角色。
+The Lead prefers idle Workers in the current Space, target project, or worktree whose roles and settings match. It starts a new Worker as needed when a seat is available. Users can specify a model or tier. Launching a Worker clears the four Lead-specific environment variables, and a model override leaves a read-only role read-only.
 
-要长期调整常规开发的用量，在 `workers.json` 的 `default` 条目把 `model` 改为 `gpt-6.2-astra`、`effort` 改为 `medium`，保留其他字段。要换 CLI，也在相应档位选择 CLI 与它支持的模型，例如 Claude Code 配 `claude-opus-5-5` 或 `claude-sonnet-5-5`，Antigravity 选 `agy`。角色模式由适配器注入，附加参数应与所选角色一致。模型可用性以本机 CLI 和账号为准。
+To adjust resource usage for routine development, set `model` to `gpt-6.2-astra` and `effort` to `medium` in the `default` entry of `workers.json`, keeping the other fields. To switch CLIs, select the CLI and a model it supports in the relevant tier. For example, use `claude-opus-5-5` or `claude-sonnet-5-5` for Claude Code, or select `agy` for Antigravity. The adapter supplies the role mode, and extra arguments should match the selected role. Model availability depends on the local CLI and account.
 
-若只想为一个任务提高推理力度，可在 Lead 终端先预览覆盖后的启动命令。移除 `--dry-run` 即可执行，个人档位配置保持原值。
+To increase reasoning effort for one task, preview the overridden launch command in the Lead terminal. The example asks the Worker to check which fields the pagination endpoint returns. Remove `--dry-run` to run it. Your saved tier configuration stays as it is.
 
 ```sh
 herdr-lead workers --json
-herdr-lead spawn --tier default --model gpt-6.2-astra --effort medium --task '核对分页接口的返回字段' --dry-run
+herdr-lead spawn --tier default --model gpt-6.2-astra --effort medium --task 'Check which fields the pagination endpoint returns' --dry-run
 ```
 
-### 本机沙箱与审批设置
+### Sandbox and approval settings
 
-内置 Codex 档位默认启用文件系统沙箱，并通过 `-a never` 关闭交互式审批。需要调整时，Worker 参数写入 `~/.config/herdr-lead/workers.json` 的 `tiers.<档位>.args`，Lead 参数写入 `~/.config/herdr-lead/agents.json` 的 `agents.<名称>.args`。
+The bundled Codex tiers enable filesystem sandboxing by default and use `-a never` to disable interactive approvals. To change the arguments, set the desired tier's `tiers.<tier>.args` in `~/.config/herdr-lead/workers.json` for Workers and the desired Agent's `agents.<name>.args` in `~/.config/herdr-lead/agents.json` for the Lead.
 
-- Codex 的全权限参数可用 `["-s", "danger-full-access"]` 或 `["--yolo"]`。`--yolo` 同时跳过审批，Worker 只指定 `-s` 时仍默认带 `-a never`。
-- Antigravity（`agy`）和 Claude Code 可加入 `["--dangerously-skip-permissions"]` 跳过工具权限审批。文件系统沙箱由各 CLI 的沙箱设置控制。
+- Codex accepts `["-s", "danger-full-access"]` or `["--yolo"]` for full access. `--yolo` also skips approvals. A Worker configured with only `-s` still gets `-a never` by default.
+- Antigravity (`agy`) and Claude Code can use `["--dangerously-skip-permissions"]` to bypass tool permission prompts. Each CLI's sandbox settings govern filesystem sandboxing.
 
-建议 `review` 档保留只读设置。Codex 的全权限参数会解除文件系统沙箱限制。
+Keep the `review` tier read-only where possible. Codex's full-access arguments disable filesystem sandbox restrictions.
 
-### 项目团队编制
+### Project team roster
 
-在项目根目录运行 `herdr-lead team init` 生成 `.herdr/team.json`，用 `herdr-lead team --json` 查看来源、岗位和配额。已有文件需显式传 `--force` 才会覆盖。可选的 `.herdr/team.md` 用于记录协作约定，也可用 `guide` 指向项目内的说明文件。若只在本机使用，可在仓库的 `.git/info/exclude` 加入 `/.herdr/team.json` 和 `/.herdr/team.md`。
+Run `herdr-lead team init` in the project root to generate `.herdr/team.json`. Use `herdr-lead team --json` to see the source, duties, and quotas. Overwriting an existing file requires explicit `--force`. Use the optional `.herdr/team.md` for collaboration guidelines, or set `guide` to point to a document within the project. For a local-only roster, add `/.herdr/team.json` and `/.herdr/team.md` to the repository's `.git/info/exclude`.
 
-内置编制是 2 个 `coder`、1 个 `pm` 和 1 个 `reviewer`。四席按需启动，另有一个 Lead 窗口。项目可设 `slots`、`maxWorkers`、`when`、`fallback`，并用 `tier`、`allowedTiers` 引用本机档位。CLI、模型、沙箱与审批参数由本机 `workers.json` 管理。缺少项目编制时使用内置模板，配置损坏或含未知字段时会报错。
+The bundled roster has two `coder` seats, one `pm` seat, and one `reviewer` seat. These four seats start on demand, with a separate Lead window. Projects can set `slots`, `maxWorkers`, `when`, and `fallback` and refer to local tiers through `tier` and `allowedTiers`. Local `workers.json` controls the CLI, model, sandbox, and approval arguments. The bundled roster applies when the project has none. Malformed configuration or unknown fields cause an error.
 
-例如 `herdr-lead spawn --duty coder --tier deep --dry-run` 可预览开发岗。省略岗位时，唯一匹配的档位自动归岗，共用的 `review` 档只计入总额。Space 总席位涵盖其他团队和旧窗口，各岗位的席位仅统计本团队成员。
+For example, `herdr-lead spawn --duty coder --tier deep --dry-run` previews a coding Worker. When the duty is omitted, a tier that matches exactly one duty is assigned to it automatically. A shared tier such as `review` only counts toward the total. The Space-wide seat count includes other teams and older sessions, while per-duty counts include only members of this team.
 
-满员时优先复用同岗，再按 `fallback` 顺序派单顶班。候选窗必须位于本次任务的工作目录。写任务还要求启动参数能确认写权限，即使配置了 `write` 档位，只读或无法判定的权限覆写也会排除该窗口。默认 `pm` 与 `reviewer` 可互代，独立审查须避开原写入窗。
+When all seats are taken, reuse a Worker with the same duty first, then use `fallback` order to assign coverage. A candidate must be working in the current task's directory. Write tasks also require launch arguments that confirm write access. A read-only or indeterminate permission override excludes a candidate even on a `write` tier. By default, `pm` and `reviewer` can cover for each other. An independent review must use a different session from the one that wrote the changes.
 
-### 本机受信技能
+### Local trusted skills
 
-在 `~/.config/herdr-lead/skills.json` 登记自己信任的技能，正文存为 `~/.config/herdr-lead/skills/<id>/SKILL.md`。ID 使用 1 至 32 个小写字母、数字、下划线或连字符，以字母或数字开头。清单和正文各限 65536 字节，每个技能目录只能包含这一份非空 UTF-8 正文，禁止 NUL 字节。程序检查托管目录和文件是否为符号链接，前提是本机 `~/.config/herdr-lead` 及其父目录的写权限受控。可用 64 位小写十六进制的 `sha256` 校验原始字节，用 `when` 记录适用场景。
+Register skills you trust in `~/.config/herdr-lead/skills.json` and store their content at `~/.config/herdr-lead/skills/<id>/SKILL.md`. IDs are 1 to 32 lowercase letters, digits, underscores, or hyphens and start with a letter or digit. The manifest and each skill body are limited to 65,536 bytes each. Each skill directory may contain only its one nonempty UTF-8 skill file, with no NUL bytes. The program checks managed directories and files for symlinks and assumes write access to the local `~/.config/herdr-lead` directory and its parents is controlled. Use a 64-character lowercase hexadecimal `sha256` to verify the original bytes and `when` to describe when the skill applies. The example is for reviewing test coverage and permission boundaries.
 
 ```json
 {
@@ -187,49 +213,58 @@ herdr-lead spawn --tier default --model gpt-6.2-astra --effort medium --task '�
       "requiresWrite": false,
       "audience": "worker",
       "clis": ["codex", "claude"],
-      "when": "审查测试覆盖和权限边界"
+      "when": "Review test coverage and permission boundaries"
     }
   }
 }
 ```
 
-`herdr-lead skills --json` 校验单文件和可选摘要，只列元数据。`herdr_list_workers` 在清单有效时返回 `skills`，遇到损坏或不可读的清单时返回 `skills_error` 和普通 Worker 盘点。CLI 用 `--skill <id>`，MCP 用 `skill`，两种派工方式都要求非空任务。Lead MCP 默认只对 Lead 会话开放，操作限于当前 Space。派工会检查技能受众、目标 CLI 和实际写权限。`requiresWrite: true` 只允许 `worker` 受众和已核实可写的 `write` 窗。
+`herdr-lead skills --json` validates the single-file layout and optional digest and lists only metadata. `herdr_list_workers` returns `skills` when the manifest is valid. If the manifest is malformed or unreadable, it returns `skills_error` alongside the ordinary Worker inventory. Use `--skill <id>` in the CLI or `skill` in MCP. Both ways of assigning work require a nonempty task. Lead MCP is restricted to Lead sessions by default and operates only within the current Space. Dispatch validates the skill's audience, the target CLI, and effective write access. `requiresWrite: true` is allowed only for the `worker` audience and a `write` session with verified write access.
 
-带技能的发送只接受有 `herdr.worker_tier` 标签的托管 Worker。通过 MCP 的 `cwd` 或 CLI 的 `--cwd` 指定目标目录，省略时使用 Lead 的 `HERDR_TARGET_DIR`。缺少目标目录时拒绝发送。校验要求 Worker 的实际目录与目标目录解析后完全一致。
+Sending a task with a skill requires a managed Worker labeled `herdr.worker_tier`. Specify the target directory with MCP's `cwd` or the CLI's `--cwd`. If omitted, the Lead's `HERDR_TARGET_DIR` is used. Sending fails if no target directory is available. The Worker's actual directory must resolve to exactly the same path as the target directory.
 
-技能正文只随本轮任务投递，并要求 Worker 以单 Agent 执行。复用或顶班时按本轮任务选择技能，省略 `skill` 时原样发送。`spawn --dry-run`、带技能的 MCP 新建结果及带技能的发送结果会返回 `subagent_lockout`。`disabled` 表示检测到对应启动参数，`unverified` 表示无法从启动参数核实。运行时禁派生由实际 CLI 执行，需要时在本机 `~/.config/herdr-lead/workers.json` 的档位 `args` 中配置。
+Skill content is sent only with the current task, which instructs the Worker to run as a single Agent. When reusing a Worker or assigning coverage, choose the skill for that round. Omitting `skill` sends the task as written. `spawn --dry-run`, MCP spawn results with a skill, and send results with a skill return `subagent_lockout`. `disabled` means the corresponding launch arguments were detected, and `unverified` means the arguments did not establish that sub-agents are disabled. The actual CLI enforces the restriction at runtime. Configure the tier's `args` in the local `~/.config/herdr-lead/workers.json` if needed.
 
-- Codex 使用 `-c features.multi_agent=false -c features.multi_agent_v2=false`。
-- Claude Code 使用 `--disable-slash-commands --disallowedTools Agent,Task,Workflow`。
-- Antigravity 的交互禁派生参数尚未核实。沿用默认 `agy` 会话与标准 1× 配额路径，禁用 `--agent`。
+- Codex uses `-c features.multi_agent=false -c features.multi_agent_v2=false`.
+- Claude Code uses `--disable-slash-commands --disallowedTools Agent,Task,Workflow`.
+- Antigravity's interactive sub-agent restriction arguments are unverified. Use the default `agy` session and its standard 1× quota path with `--agent` disabled.
 
-## CLI 适配分级
+## CLI support tiers
 
-| 级别 | Worker CLI | 适配范围 |
+| Tier | Worker CLI | Supported use |
 | --- | --- | --- |
-| Tier 1 · 优先闭环 | Codex | 优先用于无人值守的本地开发和只读审查。写入与审查角色分别使用上表所述沙箱，测试需要的资源仍须落在授权范围内。 |
-| Tier 2 · 有条件适配 | Antigravity、Claude Code | 按 write / review 分别为 agy 注入 `--mode accept-edits` / `--mode plan`，为 claude 注入 `--permission-mode acceptEdits` / `--permission-mode plan`。agy 保持默认 Agent，禁用 `--agent`。编辑和计划模式的实际访问范围、命令审批取决于客户端版本及宿主策略，不能据此承诺全程零弹窗。 |
-| Tier 3 · 手动档 | OpenCode、Cursor、Hermes、Qoder | 可配置启动入口；需自行核对规则加载、写权限、结束状态与输出回收，再决定哪些任务可交给它。 |
+| Tier 1 · Preferred for end-to-end work | Codex | Preferred for unattended local development and read-only review. Write and review roles use the respective sandboxes described above, and tests must access only authorized resources. |
+| Tier 2 · Conditional support | Antigravity, Claude Code | For write and review roles, agy receives `--mode accept-edits` / `--mode plan`, and claude receives `--permission-mode acceptEdits` / `--permission-mode plan`. agy uses its default Agent with `--agent` disabled. Actual access and approvals for edit and plan modes depend on the client version and host policy. Prompts can still appear. |
+| Tier 3 · Manual setup | OpenCode, Cursor, Hermes, Qoder | Launch entries are configurable. Verify rule loading, write access, completion status, and output collection before deciding which tasks to assign. |
 
-## 可选：更强隔离部署
+## Optional stronger isolation
 
-| 级别 | 适用场景与边界 |
+| Level | When to use it |
 | --- | --- |
-| Level 1 · 本机沙箱（默认） | 本地可信项目可直接使用角色沙箱。并行改动可用独立 worktree；worktree 仍共享 Git 元数据。 |
-| Level 2 · 本机容器或独立 OS 账号 | 需要隔离用户目录、凭据或依赖时，将 Worker 放入 Docker 或专用账号，只授予任务目录和必要测试资源。 |
-| Level 3 · 远程执行 | 通过 `hc machine add` 注册 SSH 可达的执行主机。另行配置远端仓库、Worker CLI 和权限，并核对远端任务归属后使用。 |
+| Level 1 · Local sandbox (default) | Trusted local projects can use the role-based sandbox directly. Use separate worktrees for parallel changes. Worktrees still share Git metadata. |
+| Level 2 · Local container or separate OS account | To isolate user directories, credentials, or dependencies, place Workers in Docker or a dedicated account and grant only the task directory and required test resources. |
+| Level 3 · Remote execution | Register an SSH-reachable worker host with `hc machine add`. Configure the remote repository, Worker CLI, and permissions separately, and verify task ownership on the remote host before use. |
 
-## 卸载
+## Upgrade and Uninstall
+
+To upgrade, run the following in the original clone. Reuse the options from your first installation, such as `--bin-dir`, `--agents` or `--all`, and `--no-agy-global-mcp`. Installation preserves personal configuration and workspace rules and automatically updates managed Mod files whose contents are unchanged.
+
+```sh
+git pull
+./bin/herdr-lead.mjs install
+```
+
+If you installed with `--bin-dir`, pass the same `--bin-dir` when previewing and performing uninstallation.
 
 ```sh
 herdr-lead uninstall --dry-run
 herdr-lead uninstall
 ```
 
-卸载会删除当前部署中仍与安装记录一致的 Mod 文件和因此变空的 Mod 子目录，并保留用户新增或修改的文件。同一配置目录的安装和卸载共用一把锁，遇到其他安装或卸载正在运行时，等该命令完成后重试。
+Uninstallation removes Mod files in the current deployment that still match the installation record and any Mod subdirectories made empty by that cleanup. It preserves files you added or modified. Installation and uninstallation share a lock for each configuration directory. If another installation or uninstallation is running, wait for it to finish and try again.
 
-安装前或命令尚未加入 PATH 时，可以从克隆目录运行 `./bin/herdr-lead.mjs`，参数完全相同。
+Before installation or when the command is unavailable on PATH, run `./bin/herdr-lead.mjs` from the clone with the same arguments.
 
-## 许可证
+## License
 
-本项目使用 [MIT 许可证](LICENSE)。
+This project is licensed under the [MIT License](LICENSE).
