@@ -432,6 +432,74 @@ function assertDoneTimer(TeamBoard) {
   assert.equal(timers[3].cancelled, true);
 }
 
+function assertDonePalette(renderBoard, boardModel) {
+  const descendants = node => typeof node === "string" ? [] : [node, ...node.nodes.flatMap(descendants)];
+  const readyModel = { ...boardModel, stage: "READY" };
+  const baseTheme = { done: "#0000ff", background: "#101419", foreground: "#ffffff", chrome: "#101419" };
+  for (const [theme, color, text, headerText = color] of [
+    [{ ...baseTheme, ansi2: "#aedbaa" }, "#aedbaa", "#000000"],
+    [baseTheme, "#0000ff", "#ffffff", "#ffffff"],
+    [{ ...baseTheme, done: undefined }, "#22c55e", "#000000"],
+  ]) {
+    const [header, body] = renderBoard(readyModel, new Set(), [], theme).nodes;
+    const headerNodes = descendants(header);
+    const title = headerNodes.find(node => node.nodes.includes("READY"));
+    const segment = headerNodes.find(node => node.nodes.some(child => child.nodes?.includes("DONE")));
+    const bar = segment.nodes.find(node => node.props.h === 2);
+    const label = segment.nodes.find(node => node.nodes.includes("DONE"));
+    const count = headerNodes.find(node => node.nodes.includes("Done 1"));
+    assert.deepEqual([title.props.text_color, label.props.text_color, bar.props.bg, count.props.bg, count.props.text_color],
+      [headerText, headerText, color, color, text], "READY and DONE labels, rail and count");
+
+    const card = body.nodes.find(node => node.props.id === "team-card-t2");
+    const nodes = descendants(card);
+    const avatar = nodes.find(node => node.kind === "avatar");
+    const chip = nodes.find(node => node.nodes.some(child => child.nodes?.includes("✓ DONE")));
+    const chipLabel = chip.nodes.find(node => node.nodes.includes("✓ DONE"));
+    assert.deepEqual([card.props.border_color, avatar.props.border_color, chip.props.bg], [color, color, color]);
+    assert.deepEqual([chip.props.text_color, chipLabel.props.text_color], [text, text]);
+  }
+}
+
+function assertDoneHeaderContrast(renderBoard, boardModel) {
+  const descendants = node => typeof node === "string" ? [] : [node, ...node.nodes.flatMap(descendants)];
+  const luminance = hex => {
+    assert.match(hex, /^#[\da-f]{6}$/i, "opaque sRGB color");
+    const [r, g, b] = hex.slice(1).match(/../g).map(pair => {
+      const channel = parseInt(pair, 16) / 255;
+      return channel <= 0.04045 ? channel / 12.92 : ((channel + 0.055) / 1.055) ** 2.4;
+    });
+    return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+  };
+  const contrast = (text, fill) => {
+    const [light, dark] = [luminance(text), luminance(fill)].sort((a, b) => b - a);
+    return (light + 0.05) / (dark + 0.05);
+  };
+  const win98 = {
+    ansi2: "#00aa00", raised: "#dfdfdf", chrome: "#c0c0c0",
+    surface: "#171717", background: "#000000", foreground: "#ffffff", muted: "#606060",
+  };
+  const findLabel = (nodes, text) => nodes.find(node => node.nodes.includes(text));
+  for (const [ansi2, fill] of [["#00aa00", "#00aa00"], ["#00aa0000", "#c0c0c0"], ["#00aa0080", "#60b560"]]) {
+    const theme = { ...win98, ansi2 };
+    const header = renderBoard({ ...boardModel, stage: "READY" }, new Set(), [], theme).nodes[0];
+    const nodes = descendants(header);
+    const count = findLabel(nodes, "Done 1");
+    const segment = nodes.find(node => node.nodes.includes(findLabel(nodes, "DONE")));
+    assert.equal(segment.nodes.find(node => node.props.h === 2).props.bg, ansi2);
+    assert.equal(count.props.bg, fill, "badge fill is opaque over chrome");
+    assert.ok(contrast(count.props.text_color, count.props.bg) >= 4.5, "Done count text");
+    for (const text of ["READY", "DONE"]) {
+      assert.ok(contrast(findLabel(nodes, text).props.text_color, theme.chrome) >= 4.5, text);
+    }
+  }
+  const empty = { ...boardModel, stage: "STANDBY", counts: { ...boardModel.counts, done: 0 } };
+  const nodes = descendants(renderBoard(empty, new Set(), [], win98).nodes[0]);
+  const count = findLabel(nodes, "Done 0");
+  assert.deepEqual([count.props.bg, count.props.text_color], [win98.raised, win98.muted]);
+  assert.ok(contrast(findLabel(nodes, "DONE").props.text_color, win98.chrome) >= 4.5, "inactive DONE label");
+}
+
 function assertDoneContrast(renderBoard, boardModel) {
   const findDoneChip = node => {
     if (typeof node === "string") return null;
@@ -475,6 +543,8 @@ async function checkBoardRendering(hostStub, boardModel) {
       const { renderBoard, default: TeamBoard } = await import(boardUrl);
       const { commands } = await import(hostStub);
       assertBoardRendering(renderBoard, boardModel, commands);
+      assertDoneHeaderContrast(renderBoard, boardModel);
+      assertDonePalette(renderBoard, boardModel);
       assertDoneContrast(renderBoard, boardModel);
       assertDoneTimer(TeamBoard);
     } finally {
@@ -493,6 +563,8 @@ async function checkBoardRendering(hostStub, boardModel) {
     const { commands } = await import(${JSON.stringify(hostStub)});
     const boardModel = JSON.parse(process.argv[1]);
     (${assertBoardRendering})(renderBoard, boardModel, commands);
+    (${assertDoneHeaderContrast})(renderBoard, boardModel);
+    (${assertDonePalette})(renderBoard, boardModel);
     (${assertDoneContrast})(renderBoard, boardModel);
     (${assertDoneTimer})(TeamBoard);
   `;

@@ -13,17 +13,31 @@ const stages = [
 const statusNames = { idle: "Idle", working: "Work", blocked: "Block", done: "Done" };
 const portraitSize = 68;
 
+function stateTone(token, t) {
+  return token === "done" ? (t.ansi2 || t.done || "#22c55e") : t[token];
+}
+
 function line(value, size, color) {
   return div().min_w(0).truncate().text_size(size).text_color(color).child(value);
 }
 
-function pill(value, color, t) {
-  return line(value, 10, color).font_semibold().px(5).py(1).rounded(4).bg(t.raised);
+function pill(value, color, t, background = t.raised) {
+  return line(value, 10, color).font_semibold().px(5).py(1).rounded(4).bg(background);
+}
+
+function countPill(state, count, t) {
+  const label = statusNames[state] + " " + count;
+  if (state !== "done") return pill(label, stateTone(state, t), t);
+  if (count === 0) return pill(label, t.muted, t);
+  const { background, textColor } = donePillColors(t, t.chrome);
+  return pill(label, textColor, t, background);
 }
 
 function header(model, t) {
   const blocked = model.stage === "BLOCKED";
-  const color = blocked ? t.blocked : t[stages.find(s => s[0] === model.stage)?.[2]] ?? t.dim;
+  const token = stages.find(s => s[0] === model.stage)?.[2];
+  const tone = blocked ? t.blocked : stateTone(token, t) ?? t.dim;
+  const color = token === "done" ? doneHeaderTextColor(tone, t) : tone;
   return v_flex().flex_none().p(9).gap(5).bg(t.chrome).border_b(1).border_color(t.border)
     .child(h_flex().items_center().gap(5)
       .child(line(model.space?.name || "No active space", 15, t.foreground).font_bold().flex_1())
@@ -31,18 +45,20 @@ function header(model, t) {
     .child(line(model.stage, 10, color).font_bold())
     .child(h_flex().gap(3).children(stages.map(([stage, label, token]) => {
       const active = model.stage === stage;
+      const tone = stateTone(token, t);
+      const textColor = active ? tone : t.muted;
       return v_flex().flex_1().min_w(0).gap(2)
-        .child(div().h(2).rounded(1).bg(blocked ? t.blocked : active ? t[token] : t.border))
-        .child(line(label, 9, active ? t[token] : t.muted).font_semibold());
+        .child(div().h(2).rounded(1).bg(blocked ? t.blocked : active ? tone : t.border))
+        .child(line(label, 9, token === "done" ? doneHeaderTextColor(textColor, t) : textColor).font_semibold());
     })))
     .child(h_flex().gap(3).flex_wrap().children(Object.entries(model.counts)
-      .map(([state, count]) => pill(statusNames[state] + " " + count, t[state], t))));
+      .map(([state, count]) => countPill(state, count, t))));
 }
 
 function portrait(node, available, t) {
   const identity = node?.identity;
   const frame = Avatar.new().w(portraitSize).h(portraitSize).flex_none().rounded(8).overflow_hidden()
-    .border(2).border_color(node && node.expression !== "idle" ? t[node.expression] : t.border)
+    .border(2).border_color(node && node.expression !== "idle" ? stateTone(node.expression, t) : t.border)
     .fallback(AvatarFallback.new().size_full().flex().items_center().justify_center()
       .bg(t.raised).text_color(t[identity?.accent] ?? t.muted).font_bold()
       .text_size(22).child(identity?.badge ?? "LD"));
@@ -67,40 +83,60 @@ function relativeLuminance(rgb) {
   return 0.2126 * red + 0.7152 * green + 0.0722 * blue;
 }
 
-function donePillColors(t) {
-  const done = parseHexColor(t.done);
-  if (!done) return { background: t.done, textColor: t.background };
-  let background = t.done;
-  let fill = done.rgb;
-  if (done.alpha < 1) {
-    const canvas = parseHexColor(t.canvas) ?? parseHexColor(t.background);
-    const surface = parseHexColor(t.surface);
-    const backdrop = canvas?.rgb ?? [0, 0, 0];
-    const channels = compositeColor(done, surface ? compositeColor(surface, backdrop) : backdrop)
-      .map(channel => Math.round(channel * 255));
-    // Keep the rendered fill fixed when the card's surface changes on hover.
-    background = "#" + channels.map(channel => channel.toString(16).padStart(2, "0")).join("");
-    fill = channels.map(channel => channel / 255);
-  }
-  const fillLuminance = relativeLuminance(fill);
+function surfaceRgb(surface, t) {
+  const canvas = parseHexColor(t.canvas) ?? parseHexColor(t.background);
+  const backdrop = canvas?.rgb ?? [0, 0, 0];
+  return surface ? compositeColor(surface, backdrop) : backdrop;
+}
 
-  let best = t.background, bestContrast = 0;
-  for (const candidate of [t.background, t.foreground, t.canvas, "#ffffff", "#000000"]) {
+function textContrast(color, fill, fillLuminance) {
+  const luminance = relativeLuminance(compositeColor(color, fill));
+  return (Math.max(luminance, fillLuminance) + 0.05) / (Math.min(luminance, fillLuminance) + 0.05);
+}
+
+function bestTextColor(fill, candidates) {
+  const fillLuminance = relativeLuminance(fill);
+  let best = candidates[0], bestContrast = 0;
+  for (const candidate of candidates) {
     const color = parseHexColor(candidate);
     if (!color) continue;
-    const luminance = relativeLuminance(compositeColor(color, fill));
-    const contrast = (Math.max(luminance, fillLuminance) + 0.05) / (Math.min(luminance, fillLuminance) + 0.05);
+    const contrast = textContrast(color, fill, fillLuminance);
     if (contrast > bestContrast) {
       best = candidate;
       bestContrast = contrast;
     }
   }
-  return { background, textColor: best };
+  return best;
+}
+
+function doneHeaderTextColor(tone, t) {
+  const color = parseHexColor(tone);
+  const chrome = parseHexColor(t.chrome);
+  if (!color || !chrome) return tone;
+  const fill = surfaceRgb(chrome, t);
+  return textContrast(color, fill, relativeLuminance(fill)) < 4.5
+    ? bestTextColor(fill, [t.foreground, "#000000", "#ffffff"])
+    : tone;
+}
+
+function donePillColors(t, backdrop) {
+  let background = stateTone("done", t);
+  const done = parseHexColor(background);
+  if (!done) return { background, textColor: t.background };
+  let fill = done.rgb;
+  if (done.alpha < 1) {
+    const channels = compositeColor(done, surfaceRgb(parseHexColor(backdrop), t))
+      .map(channel => Math.round(channel * 255));
+    // Keep the rendered fill fixed when the card's surface changes on hover.
+    background = "#" + channels.map(channel => channel.toString(16).padStart(2, "0")).join("");
+    fill = channels.map(channel => channel / 255);
+  }
+  return { background, textColor: bestTextColor(fill, [t.background, t.foreground, t.canvas, "#ffffff", "#000000"]) };
 }
 
 function statePill(node, t) {
   const done = node.expression === "done";
-  const { background, textColor } = done ? donePillColors(t) : {
+  const { background, textColor } = done ? donePillColors(t, t.surface) : {
     background: t.raised,
     textColor: node.expression === "idle" ? t.muted : t[node.expression],
   };
@@ -112,7 +148,7 @@ function statePill(node, t) {
 function card(node, isLead, available, t, onAcknowledge) {
   const highlighted = node?.expression === "blocked" || node?.expression === "done";
   const slot = v_flex().flex_none().min_w(0).gap(5).p(7).rounded(7).bg(t.surface)
-    .border(1).border_color(highlighted ? t[node.expression] : t.border);
+    .border(1).border_color(highlighted ? stateTone(node.expression, t) : t.border);
   const banner = h_flex().items_center().gap(4).flex_wrap()
     .child(line(isLead ? "LEAD · 主理人" : node.label ?? "AD HOC", 10, t.accent).font_bold());
   if (node) banner.child(pill(node.identity.name, t[node.identity.accent], t));
