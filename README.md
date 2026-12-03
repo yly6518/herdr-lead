@@ -2,66 +2,131 @@
 
 English | [简体中文](README.zh-CN.md)
 
-Give the Lead a local development task in a Herdr Desktop project Space, then step away from the terminal. In v0.2.0-alpha.1, the Lead assigns work, waits for results, collects review findings, and sends fixes and retests back to the original Worker. The goal is to run this sequence continuously within the authorized project scope and contact you only when there is a result ready to review, a real design decision to resolve, or a blocker it cannot recover from.
+`herdr-lead` is a local multi-agent orchestrator built on Herdr (Herdr Desktop + `hc`). It organizes coding CLIs such as Antigravity, Codex, and Claude Code into a local engineering team with a **Lead**, **role-isolated Workers**, and a live **Team Board** sidebar—with zero third-party npm runtime dependencies.
 
-High-impact operations follow the authorization already granted. If a push, merge into the main branch, deployment, external message, persistent data deletion, or write of task artifacts outside the project requires authorization, the Lead explains the impact and asks for approval in a single request before proceeding. The whole workflow runs on one computer without an intranet server. The launcher uses Node.js and has no third-party runtime dependencies.
+---
 
-## Why a separate workspace
+## Features
 
-A chat instruction such as “you are the Lead” gets summarized by `/compact` and is absent from new sessions. Putting that instruction in the project's `AGENTS.md` would give dispatch instructions to every Worker launched from the repository. herdr-lead puts the role in the rules file of a separate workspace. CLIs that support project rules can reload it in new sessions and recover it from the original file after compaction. Claude Code imports the same rules through a one-line `@AGENTS.md` reference.
-
-Antigravity loads workspace rules through the default `agy` session and requires no custom `--agent` role. Taking default usage as **1×**, project experience has seen custom Agents consume about **4×** the quota. Actual usage depends on the model, account, and server-side policy. Codex and Claude Code likewise use their standard CLI sessions and are metered under their respective plans.
+- **Isolated Lead workspace**: the Lead runs inside `~/.config/herdr-lead/workspace` to plan, dispatch, and verify work, while Workers run directly inside your target repository—keeping rules separate and preserving the Lead's role across `/compact` and restarts.
+- **Role separation and permission checks**: built-in `coder` (write), `reviewer` (read-only), and `pm` (read-only) duties. Read-only roles launch in read-only mode (filesystem read-only sandbox for Codex; `plan` mode for Antigravity and Claude), and write-flagged tasks or write skills verify launch arguments before dispatch.
+- **Mix and match CLIs**: combine Antigravity (`agy`), Codex (`codex`), Claude Code (`claude`), and other CLIs in one Space. Every Worker runs in a persistent Herdr terminal that you can inspect or take over anytime.
+- **Quota and single-agent controls**: configure per-duty team slots and Space-wide live Worker limits (`maxWorkers`) in `.herdr/team.json`; when full, `spawn` rejects new launches and suggests idle reuse candidates. Skill-backed turns prepend single-agent instructions, and runtime subagent-lockout flags can be configured in `workers.json`.
+- **Bundled Team Board sidebar**: synced automatically by `herdr-lead install` into Herdr Desktop, showing the Lead, duty rosters, model avatars, and live `WORKING` / `BLOCKED` / `✓ DONE` / `IDLE` states with click-to-focus navigation.
+- **Local trusted Skills**: register custom skills in `~/.config/herdr-lead/skills.json` backed by `skills/<id>/SKILL.md`, injected per turn with write-permission gating and optional SHA-256 verification.
+- **Approval boundaries**: local development, testing, review, and rework run continuously, pausing for user input on real design decisions, unrecoverable blockers, or unauthorized high-impact actions (`git push`, merging to main, deployments, deleting persistent data).
 
 ```mermaid
 flowchart LR
     U["Herdr Desktop + / hc run"] --> L
-    subgraph Lead["Lead Workspace"]
-        L["Default CLI session"]
+    subgraph Lead["Isolated Lead Workspace (~/.config/herdr-lead/workspace)"]
+        L["Lead CLI session"]
         R["AGENTS.md · Dispatch handbook · notes/"] --> L
     end
-    subgraph Project["Target Project + Workers"]
+    subgraph Project["Target Project + Role-Isolated Workers"]
         P["Project code and rules"]
-        W["Worker · Target repository or worktree"]
-        W -->|"Edit and test"| P
+        C["coder Worker (write)"]
+        RV["reviewer / pm Worker (read-only mode)"]
+        C -->|"Edit, test, rework"| P
+        RV -->|"Read-only research & review"| P
     end
-    L -->|"Read context"| P
-    L -->|"Assign work or request fixes via MCP"| W
-    L -->|"wait for status · read the current round's output"| W
+    L -->|"Read-only scoping & checks"| P
+    L -->|"Dispatch / rework via MCP"| C
+    L -->|"Independent review via MCP"| RV
+    L -->|"wait for status · read output"| Project
 ```
 
-The launcher saves the invocation directory or `--target` in `HERDR_TARGET_DIR`, then switches to `~/.config/herdr-lead/workspace` and sets `HERDR_ROLE=lead`, `HERDR_LEAD_WORKSPACE`, and `HERDR_LEAD_AGENT`. Workers start directly in the project directory and usually load only that project's rules. File permissions, user-level skills, and control through hc remain shared under the same OS account.
+---
 
-In a Herdr terminal that provides `HC_TERMINAL_ID`, the launcher sets `herdr.role=lead`, `herdr.lead_agent`, `herdr.lead_cli`, `herdr.lead_target`, and a unique `herdr.lead_session` before starting the Lead. The last effective explicit model comes from the Agent configuration or CLI arguments and is written to both `HERDR_LEAD_MODEL` and `herdr.lead_model`. On exit or launch failure, the launcher checks the session label before restoring the outer Lead's labels or clearing the current session's labels. If ownership still cannot be read after retries, it leaves the labels as they are.
+## Installation & Quick Start
 
-Codex Lead starts in the Lead workspace with `--no-daemon -s workspace-write` by default. The launcher uses only the Lead workspace as a writable project root, with handoff notes stored in its `notes/` directory. `$HERDR_TARGET_DIR` supplies the target path. The project remains read-only when it lies outside the sandbox's writable roots. Use Codex's `--add-dir` to explicitly add a writable root. The default agy and Claude Code configurations use `--add-dir` to include the project directory, with access governed by each CLI.
+### Step 0: Prerequisites
 
-Use `herdr-lead codex -- -s read-only` for a read-only Lead session. When resuming with `herdr-lead codex -- resume`, Codex handles sandbox permissions and the launcher still supplies the Lead MCP configuration. For the bundled `codex` entry, if the local `~/.config/herdr-lead/agents.json` still uses the old factory arguments `["--no-daemon", "--add-dir", "{target_dir}"]`, the launcher maps them to `["--no-daemon"]` at runtime.
+- **Node.js `>= 20.0.0`** (zero third-party runtime dependencies—**no `npm install` needed**)
+- **Herdr Desktop (`herdr-app`)** and a working **herdr-core (`hc`)** setup
+- At least one signed-in coding CLI (recommended setup: `agy`, `claude`, or `codex` as Lead; `codex` as Worker)
+- Make sure `~/.local/bin` is on your `PATH` (or pass `--bin-dir <dir>` during install to target another directory on your `PATH`)
 
-## Quick Start
-
-You need Node.js `>= 20.0.0`, Herdr Desktop (herdr-app), a working herdr-core / `hc` setup, and at least one signed-in Agent CLI. There are no third-party runtime dependencies, so `npm install` is unnecessary.
-
-Make sure `~/.local/bin` is on your `PATH`, or use `--bin-dir <dir>` during installation to select a different directory already on your `PATH`. Copy this repository's clone URL and paste it when the terminal prompts for it.
+### Step 1: Clone and Install
 
 ```sh
-printf 'Repository clone URL: '
-read -r kit_url
-git clone "$kit_url" herdr-lead
+git clone <repository-clone-url> herdr-lead
 cd herdr-lead
-./bin/herdr-lead.mjs list
-./bin/herdr-lead.mjs install --dry-run
-./bin/herdr-lead.mjs install
+
+./bin/herdr-lead.mjs list                # List configured CLI entries
+./bin/herdr-lead.mjs install --dry-run   # Optional: preview what will be installed
+./bin/herdr-lead.mjs install             # Install everything
 ```
 
-The model names in the default `workers.json` must match your CLI and subscription channel. Before assigning your first task, run `herdr-lead workers` in a regular terminal to check the tiers and models, then adjust `~/.config/herdr-lead/workers.json` as needed. To specify a Lead model, you can also edit `agents.json` in the same directory. Run `herdr-lead spawn --dry-run` in the Lead terminal in Herdr to preview the launch arguments. For the same preview from a regular terminal, pass `--space <space-id> --tab <tab-id>` explicitly.
+One `install` command sets up four things (without overwriting personal edits you make later):
+1. Symlinks `~/.local/bin/herdr-lead`;
+2. Initializes the isolated Lead workspace (`~/.config/herdr-lead/workspace`) and default configs (`agents.json`, `workers.json`);
+3. Detects installed CLIs on your `PATH`, adds Lead entries to Herdr Desktop's `+` menu, and wires up the local MCP server;
+4. Syncs the bundled **Team Board** Mod into `~/.config/herdr-app/mods/team-board/`.
 
-By default, `herdr-lead install` syncs the bundled `mods/` into `~/.config/herdr-app/mods/`. It skips `RECIPE.md`, `preview.png`, `.DS_Store`, and the private top-level `assets/` directory in each Mod. `~/.config/herdr-lead/installed-mods.json` records SHA-256 hashes by resolved deployment path. With `HERDR_APP_HOME` set to a different location, each deployment is updated and uninstalled independently. The legacy flat manifest applies only to the default deployment. Upgrades update or remove managed files whose contents are unchanged. The same cleanup applies if the entire bundled `mods/` directory is removed. Use `--force` to overwrite files with the same names and `--dry-run` to preview changes.
+> Use `--agents agy,codex` to register a subset, or `--all` to register every entry in `agents.json`.
 
-### Opening Team Board
+### Step 2: Check Your Model Names (Important!)
 
-In the Herdr Desktop command palette, run **Open Team State Overlay** to open the board as an overlay.
+The bundled `~/.config/herdr-lead/workers.json` contains placeholder model names—**available model IDs depend on your CLI and account plan**. Before your first dispatch, inspect the configured tiers:
 
-For a persistent right sidebar, copy a layout whose top-level `type` is `"row"`. For example, copy the built-in `main.json` to `~/.config/herdr-app/layouts/team.json`. Append the block below to the copy's top-level `children` array. Switch to that layout, then use **Toggle Team State Sidebar** in the command palette to show or hide the sidebar.
+```sh
+herdr-lead workers
+```
+
+Edit `~/.config/herdr-lead/workers.json` to match models your CLI actually supports. Example:
+
+```json
+{
+  "defaultTier": "default",
+  "defaultPlacement": "pane",
+  "tiers": {
+    "fast": {
+      "when": "Copy edits, log checks, small fixes, single-file tests",
+      "cmd": "codex",
+      "model": "gpt-6.2-sol",
+      "effort": "low",
+      "args": [],
+      "role": "write"
+    },
+    "default": {
+      "when": "Routine feature work, daily iteration, API integration",
+      "cmd": "codex",
+      "model": "gpt-6.2-astra",
+      "effort": "medium",
+      "args": [],
+      "role": "write"
+    },
+    "review": {
+      "when": "Independent read-only code and design review",
+      "cmd": "codex",
+      "model": "gpt-6.2-astra",
+      "effort": "high",
+      "args": [],
+      "role": "review"
+    }
+  }
+}
+```
+
+To pin a specific model for your Lead as well, add `"model"` (and optionally `"effort"`) to `~/.config/herdr-lead/agents.json`:
+
+```json
+{
+  "agents": {
+    "agy": {
+      "model": "gemini-4-neon-xhigh"
+    }
+  }
+}
+```
+
+### Step 3: Open the Team Board Sidebar
+
+The `team-board` Mod is installed automatically. Open it in either of two ways:
+
+- **Option A (Instant Overlay)**: Open the Herdr Desktop command palette and run **`Open Team State Overlay`**.
+- **Option B (Recommended: Persistent Right Sidebar)**: Copy a layout whose top-level `type` is `"row"` (for example, copy built-in `main.json` to `~/.config/herdr-app/layouts/team.json`), append the block below to its top-level `children` array, and switch to that layout:
 
 ```json
 {
@@ -75,195 +140,254 @@ For a persistent right sidebar, copy a layout whose top-level `type` is `"row"`.
 }
 ```
 
-### Launching a Lead
+Once active, toggle the sidebar anytime with **`Toggle Team State Sidebar`** from the command palette (or bind a shortcut to it).
 
-In Herdr Desktop, open the Space for the **target project**, click **+**, and select a registered Lead entry. The installer updates `~/.config/herdr-app/programs.json`. To launch from a terminal, preview the same target first, then launch from the actual project path.
+The board highlights four clear states:
+- **`WORKING`**: actively running (animated spinner + cyan avatar border);
+- **`BLOCKED`**: waiting on a prompt or error (red card frame);
+- **`✓ DONE`**: just finished and ready for review (green card frame and filled badge; native unread background tabs stay `DONE` until viewed, while visible split panes or inferred completions stay green for 3 minutes before settling to `IDLE`, or clear immediately when you click the card);
+- **`IDLE`**: standing by for the next task (low-contrast neutral frame).
+
+### Step 4: Launch Your First Lead
+
+1. Open your **target project Space** in Herdr Desktop, click **`+`**, and pick a Lead entry (such as **Lead · Antigravity**, **Lead · Codex**, or **Lead · Claude**).
+   Or launch from a terminal:
+   ```sh
+   herdr-lead agy --target /path/to/project --dry-run      # Preview launch args
+   hc run --cwd /path/to/project -- herdr-lead agy         # Launch in Herdr
+   ```
+2. Ask the Lead: **"Report your role, current directory, and target project."**
+   - Current directory should be `~/.config/herdr-lead/workspace`; target project should be your repository.
+3. (Optional) Run `herdr-lead spawn --dry-run` inside the Lead terminal to preview Worker launch args (from a regular terminal outside Herdr, pass `--space <space-id> --tab <tab-id>`).
+4. Hand over a real task—for example, *"Add input validation and unit tests for endpoint X, run an independent review, and report back."* The Lead will split out Workers, collect test exit codes, run read-only review, and loop through fixes before reporting back.
+
+---
+
+## Configuration
+
+### 1. Local Compute & Permission Tiers (`~/.config/herdr-lead/workers.json`)
+
+`workers.json` controls which CLI, model, reasoning effort, and permission level each tier uses:
+
+| Tier | Role | Typical Use |
+| --- | --- | --- |
+| `fast` | `write` | Copy edits, logs, small fixes, single-file tests |
+| `default` | `write` | Routine feature implementation and iteration |
+| `deep` | `write` | Hard debugging, concurrency/security boundaries, architecture |
+| `review` | `review` (read-only) | Independent code review, cross-module investigation, root-cause analysis |
+
+- Swap CLIs by changing `cmd` and `model` in any tier (e.g., `claude` with a Claude model, or `agy` with a Gemini model).
+- Override a single task without editing config:
+  ```sh
+  herdr-lead spawn --tier default --model gpt-6.2-astra --effort medium --task "Check pagination fields" --dry-run
+  ```
+- **Sandboxes & approvals**: Codex write tiers automatically add `--no-daemon -s workspace-write -a never`, while review tiers add `--no-daemon -s read-only -a never`. For trusted local repos that need unrestricted filesystem access, add `["-s", "danger-full-access"]` or `["--yolo"]` to a write tier's `args`; for `agy` / `claude`, `["--dangerously-skip-permissions"]` skips approval prompts (filesystem sandboxing remains governed by each CLI). **Keep `review` read-only.**
+
+### 2. Project Team Roster (`.herdr/team.json`)
+
+Initialize a per-project roster in any repository root to control headcount and fallback rules:
 
 ```sh
-herdr-lead agy --target /path/to/project --dry-run
-hc run --cwd /path/to/project -- herdr-lead agy
+herdr-lead team init          # Creates .herdr/team.json
+herdr-lead team --json        # Inspect active roster and quotas
 ```
 
-Once the session opens, ask the Lead to report its role, current directory, and target directory. The current directory should be the Lead workspace and the target directory should be the selected project. With another CLI, also confirm that it can read the workspace rules and the target directory.
-
-## Local MCP
-
-Local MCP is restricted to Lead sessions by default. `herdr-lead mcp` connects to its client over local standard input and output and exposes orchestration tools only when `HERDR_ROLE=lead`. Ordinary sessions and Workers can connect, but receive an empty tool list and cannot call the tools directly. Use `--allow-non-lead` only for explicit debugging.
-
-| Lead CLI | Integration |
-| --- | --- |
-| Antigravity | When `agy` is selected for installation, `herdr-lead install` merges a `herdr-lead` entry into `~/.gemini/config/mcp_config.json` by default and preserves other MCP servers. All seven tools use `eager: true`, and long waits use `timeoutSeconds: 600`. The integration uses the default agy session without registering a custom Agent. |
-| Claude Code | Reads `.mcp.json` from the root of the Lead workspace automatically. |
-| Codex | `herdr-lead codex` passes MCP configuration into the current Lead session with `-c`, forwards the Lead environment variables, and sets `tool_timeout_sec=600`. No manual `codex mcp add` is needed. The launcher leaves the global `~/.codex/config.toml` intact, and Codex Workers do not inherit this session configuration. |
-
-Interactive Antigravity loads global MCP servers at startup, so new and resumed Lead sessions can use orchestration tools on the first turn. `herdr-lead uninstall` removes the global entry added by the installer.
-
-To enable MCP only in the Lead workspace, run `herdr-lead install --no-agy-global-mcp` to use the workspace's `.agents/mcp_config.json`. In interactive mode, this connection usually becomes ready after the first message is sent. On upgrade, `herdr-lead install` automatically removes the old `.agents/plugins/herdr-lead/` plugin directory if its contents are unchanged.
-
-**Resuming a session.** Run `herdr-lead agy --target /path/to/project -- --resume <id>`, replacing `<id>` with the actual session ID. With the default installation, the Lead can call `herdr_get_lead_context` on the first turn to verify the target project and assign work. If you installed with `--no-agy-global-mcp`, use the first turn to verify the workspace and target directory, then assign work once the tools are available.
-
-The seven tools operate only in the current Space. The Lead uses `herdr_get_lead_context` to check the environment, `herdr_list_workers` to find candidates, and `herdr_spawn_worker` to start a Worker. It uses `herdr_wait_workers` to wait for events, `herdr_read_worker` to collect the current round's output, `herdr_send_worker` to request fixes, and `herdr_interrupt_worker` to interrupt work. The default pane placement retains the parent and uses `--outlive-parent --no-notify`. It keeps the Space and Tab labels and opens the Worker in a visible split in the current Tab.
-
-A Worker can end its turn after writing a summary in the terminal. Coding summaries list changes, test commands, and exit codes. Independent reviews report “pass”, “changes required”, or “decision needed”, with file and line references. After receiving done, the Lead still reads the output, checks the actual diff, and reviews the new version after fixes.
-
-## Same-tab split layout
-
-In the default `pane` mode, after `herdr-lead spawn` or `herdr_spawn_worker` starts a Worker, herdr-core uses the herdr-app layout document to rearrange the current Tab while preserving keyboard focus. The pane counts include the Lead.
-
-| Panes | Layout |
-| --- | --- |
-| 2 | Lead on the left and Worker on the right, each taking half. |
-| 3 | Lead takes the left half, with two Workers stacked on the right. |
-| 4 | Equal 2×2 grid, with the Lead in the upper-left quarter. |
-| 5 or more | The Lead stays in the upper left and the remaining panes are arranged in rows. Five panes use two above and three below, six use two rows of three, and nine use three rows of three. |
-
-Run `herdr-lead rebalance` to rearrange panes manually. If the Desktop layout document is unavailable or automatic rearrangement fails, Herdr keeps its default layout without reporting an error.
-
-## Commands
-
-| Command | Purpose |
-| --- | --- |
-| `herdr-lead list` | List configured Agent keys. |
-| `herdr-lead install [--agents a,b] [--all] [--no-agy-global-mcp] [--force] [--dry-run]` | Install the workspace and launcher and register Desktop menu entries. Use `--agents agy,codex` to select a subset or `--all` to select all configured entries. Preview what will be overwritten before using `--force`. |
-| `herdr-lead <agent-key> [--target <dir>] [--dry-run] [-- <extra-args...>]` | Launch a Lead from the current or specified project and pass arguments after `--` to its CLI. |
-| `herdr-lead workers [--json]` | Show Worker tiers and configuration. Use `--json` for scripts. |
-| `herdr-lead skills [--json]` | Validate and list locally registered skills. |
-| `herdr-lead team [init] [--cwd <dir>] [--force] [--json]` | Show the effective team roster or initialize the project template in the specified directory. |
-| `herdr-lead spawn [--duty <name>] [--tier <tier>] [--model <m>] [--effort <e>] [--place <place>] [--cwd <dir>] [--space <id>] [--tab <id>] [--task <text>] [--skill <id>] [--dry-run] [-- <extra-args...>]` | Start a Worker in the target project. The tier defaults to `default` and placement defaults to `pane`, with `tab` and `peek` also supported. Omit `--task` to start an idle Worker. |
-| `herdr-lead rebalance [--lead <id>] [--space <id>] [--tab <id>] [--json]` | Manually rearrange the current Tab's panes into a balanced grid. |
-| `herdr-lead wait` | Wait for a Worker status change or a new user message. Read the corresponding round after receiving an event. |
-| `herdr-lead read` | Read terminal output from the specified Worker. |
-| `herdr-lead send <terminal> <text> [--skill <id>] [--cwd <dir>] [--require-write]` | Send a task or request fixes from the Lead to a specified Worker. |
-| `herdr-lead interrupt` | Interrupt the specified Worker during its current task. |
-| `herdr-lead mcp [--allow-non-lead]` | Start the local MCP server for Lead clients. |
-| `herdr-lead uninstall [--dry-run]` | Preview or perform uninstallation. |
-
-## Customizing rules and Agents
-
-Edit the installed `~/.config/herdr-lead/workspace/AGENTS.md` to change how the Lead works. Reinstalling normally preserves existing rules. Put shared development conventions in the project's rules files and keep private Lead handoff notes in the Lead workspace's `notes/` directory.
-
-To integrate Hermes, OpenCode, Cursor, Qoder, or another CLI, open the repository's `agents.json` and copy the closest entry. Keep the structure and set a unique key, the actual executable, and arguments supported by that CLI. Check its `--help` for extra-directory options and rules-file support. After editing, run `./bin/herdr-lead.mjs list`, then preview with `./bin/herdr-lead.mjs install --agents <key> --dry-run` and install. Finally, use the new key to preview its launch arguments. If the CLI requires a different rules entry point, reference the existing `AGENTS.md` from the Lead workspace using that CLI's convention.
-
-## Customizing Lead models and Worker tiers
-
-**Lead models.** The bundled `agents.json` omits the optional `model` and `effort` fields by default, so each CLI uses its own defaults. Set personal preferences in `~/.config/herdr-lead/agents.json`. For example, merge the following configuration into your existing settings to choose an agy model. Existing launch arguments still apply.
+The built-in default allows up to 4 Workers (`2 coder + 1 pm + 1 reviewer`). To keep token usage tight, cap every duty at `1` slot (`maxWorkers: 3`):
 
 ```json
 {
-  "agents": {
-    "agy": {
-      "model": "gemini-4-neon-xhigh"
+  "version": 1,
+  "maxWorkers": 3,
+  "duties": {
+    "coder": {
+      "slots": 1,
+      "tier": "default",
+      "allowedTiers": ["fast", "default", "deep"],
+      "fallback": [],
+      "when": "Feature work, code edits, tests, and rework"
+    },
+    "pm": {
+      "slots": 1,
+      "tier": "review",
+      "fallback": ["reviewer"],
+      "when": "Scoping, planning, and read-only research"
+    },
+    "reviewer": {
+      "slots": 1,
+      "tier": "review",
+      "fallback": ["pm"],
+      "when": "Independent read-only code and design review"
     }
   }
 }
 ```
 
-Some agy model IDs include an effort suffix such as `-xhigh`. For CLIs that accept a separate `effort` setting, add that field as needed. Use `herdr-lead agy --dry-run` to check the actual arguments. Model selection still uses the default agy session without `--agent`.
+- When a duty is at capacity, the Lead reuses an idle Worker in that duty first, then falls back in `fallback` order (write tasks never go to read-only panes; independent reviews never go back to the author pane).
+- Add an optional `.herdr/team.md` for project-specific collaboration notes. To keep your roster local without committing it, add `/.herdr/team.json` and `/.herdr/team.md` to `.git/info/exclude`.
 
-**Worker tiers.** Edit `~/.config/herdr-lead/workers.json` to change a tier's `role`, CLI, model, and effort. The role determines write access. The model and reasoning effort determine how the task is run.
+---
 
-| Tier | role | Default CLI / model | effort | Use case |
-| --- | --- | --- | --- | --- |
-| `fast` | `write` | codex / `gpt-6.2-sol` | low | Copy, logs, small fixes, and single-file tests. |
-| `default` | `write` | codex / `gpt-6.2-sol` | max | Routine development, iterations, and integration. |
-| `deep` | `write` | codex / `gpt-6.2-astra` | high | Complex fixes, concurrency, changes to security boundaries, and architectural work. |
-| `review` | `review` | codex / `gpt-6.2-astra` | high | Independent review, cross-module read-only investigation, and root-cause analysis with findings and evidence. |
+### 3. Local Trusted Skills (`~/.config/herdr-lead/skills.json`)
 
-Codex write roles automatically receive `--no-daemon -s workspace-write -a never` and can edit and run tests in the workspace sandbox. Review roles receive `--no-daemon -s read-only -a never`, so the sandbox blocks repository writes. Both disable runtime elevation prompts. Operations outside the sandbox fail, and the Lead collects the errors. A read-only review can use `git diff --no-ext-diff` and `git --no-optional-locks status` to inspect changes and untracked files.
+This repository **does not bundle** third-party community skills. It ships only the Lead's orchestration handbook ([herdr-orchestrate](workspace/skills/herdr-orchestrate/SKILL.md)) and the local trusted-skill loader. You can register your own `SKILL.md` files locally; on dispatch, the skill body is inlined at the top of that turn's task (scoped to that turn only, replacing any previous turn's skill).
 
-The Lead prefers idle Workers in the current Space, target project, or worktree whose roles and settings match. It starts a new Worker as needed when a seat is available. Users can specify a model or tier. Launching a Worker clears the four Lead-specific environment variables, and a model override leaves a read-only role read-only.
+#### Step 1: Create the Skill File
 
-To adjust resource usage for routine development, set `model` to `gpt-6.2-astra` and `effort` to `medium` in the `default` entry of `workers.json`, keeping the other fields. To switch CLIs, select the CLI and a model it supports in the relevant tier. For example, use `claude-opus-5-5` or `claude-sonnet-5-5` for Claude Code, or select `agy` for Antigravity. The adapter supplies the role mode, and extra arguments should match the selected role. Model availability depends on the local CLI and account.
-
-To increase reasoning effort for one task, preview the overridden launch command in the Lead terminal. The example asks the Worker to check which fields the pagination endpoint returns. Remove `--dry-run` to run it. Your saved tier configuration stays as it is.
+Give each skill its own folder containing a single `SKILL.md`:
 
 ```sh
-herdr-lead workers --json
-herdr-lead spawn --tier default --model gpt-6.2-astra --effort medium --task 'Check which fields the pagination endpoint returns' --dry-run
+mkdir -p ~/.config/herdr-lead/skills/code-review
 ```
 
-### Sandbox and approval settings
+Write `~/.config/herdr-lead/skills/code-review/SKILL.md` (example read-only review skill):
 
-The bundled Codex tiers enable filesystem sandboxing by default and use `-a never` to disable interactive approvals. To change the arguments, set the desired tier's `tiers.<tier>.args` in `~/.config/herdr-lead/workers.json` for Workers and the desired Agent's `agents.<name>.args` in `~/.config/herdr-lead/agents.json` for the Lead.
+```markdown
+# Independent Read-Only Code Review
 
-- Codex accepts `["-s", "danger-full-access"]` or `["--yolo"]` for full access. `--yolo` also skips approvals. A Worker configured with only `-s` still gets `-a never` by default.
-- Antigravity (`agy`) and Claude Code can use `["--dangerously-skip-permissions"]` to bypass tool permission prompts. Each CLI's sandbox settings govern filesystem sandboxing.
+Stay strictly read-only. Never edit files or spawn subagents.
 
-Keep the `review` tier read-only where possible. Codex's full-access arguments disable filesystem sandbox restrictions.
+1. Run `git --no-optional-locks status`, `git diff --no-ext-diff`, and `git diff --no-ext-diff --cached`.
+2. Focus on real logic bugs, permission/security boundaries, races, and regressions; skip pure style nits.
+3. Return one verdict: **PASS / NEEDS REWORK / NEEDS DECISION**, with exact `file:line`, trigger, and evidence for each finding.
+```
 
-### Project team roster
+#### Step 2: Register It in `~/.config/herdr-lead/skills.json`
 
-Run `herdr-lead team init` in the project root to generate `.herdr/team.json`. Use `herdr-lead team --json` to see the source, duties, and quotas. Overwriting an existing file requires explicit `--force`. Use the optional `.herdr/team.md` for collaboration guidelines, or set `guide` to point to a document within the project. For a local-only roster, add `/.herdr/team.json` and `/.herdr/team.md` to the repository's `.git/info/exclude`.
-
-The bundled roster has two `coder` seats, one `pm` seat, and one `reviewer` seat. These four seats start on demand, with a separate Lead window. Projects can set `slots`, `maxWorkers`, `when`, and `fallback` and refer to local tiers through `tier` and `allowedTiers`. Local `workers.json` controls the CLI, model, sandbox, and approval arguments. The bundled roster applies when the project has none. Malformed configuration or unknown fields cause an error.
-
-For example, `herdr-lead spawn --duty coder --tier deep --dry-run` previews a coding Worker. When the duty is omitted, a tier that matches exactly one duty is assigned to it automatically. A shared tier such as `review` only counts toward the total. The Space-wide seat count includes other teams and older sessions, while per-duty counts include only members of this team.
-
-When all seats are taken, reuse a Worker with the same duty first, then use `fallback` order to assign coverage. A candidate must be working in the current task's directory. Write tasks also require launch arguments that confirm write access. A read-only or indeterminate permission override excludes a candidate even on a `write` tier. By default, `pm` and `reviewer` can cover for each other. An independent review must use a different session from the one that wrote the changes.
-
-### Local trusted skills
-
-Register skills you trust in `~/.config/herdr-lead/skills.json` and store their content at `~/.config/herdr-lead/skills/<id>/SKILL.md`. IDs are 1 to 32 lowercase letters, digits, underscores, or hyphens and start with a letter or digit. The manifest and each skill body are limited to 65,536 bytes each. Each skill directory may contain only its one nonempty UTF-8 skill file, with no NUL bytes. The program checks managed directories and files for symlinks and assumes write access to the local `~/.config/herdr-lead` directory and its parents is controlled. Use a 64-character lowercase hexadecimal `sha256` to verify the original bytes and `when` to describe when the skill applies. The example is for reviewing test coverage and permission boundaries.
+Create or edit `~/.config/herdr-lead/skills.json` to register `code-review` (to add more skills later—such as a write-enabled `tdd-flow`—create its `SKILL.md` first, then add an entry with `"requiresWrite": true`):
 
 ```json
 {
   "version": 1,
   "skills": {
-    "review-checklist": {
+    "code-review": {
       "requiresWrite": false,
       "audience": "worker",
-      "clis": ["codex", "claude"],
-      "when": "Review test coverage and permission boundaries"
+      "clis": ["codex", "claude", "agy"],
+      "when": "Independent read-only diff review focused on bugs and regressions"
     }
   }
 }
 ```
 
-`herdr-lead skills --json` validates the single-file layout and optional digest and lists only metadata. `herdr_list_workers` returns `skills` when the manifest is valid. If the manifest is malformed or unreadable, it returns `skills_error` alongside the ordinary Worker inventory. Use `--skill <id>` in the CLI or `skill` in MCP. Both ways of assigning work require a nonempty task. Lead MCP is restricted to Lead sessions by default and operates only within the current Space. Dispatch validates the skill's audience, the target CLI, and effective write access. `requiresWrite: true` is allowed only for the `worker` audience and a `write` session with verified write access.
+Manifest fields:
 
-Sending a task with a skill requires a managed Worker labeled `herdr.worker_tier`. Specify the target directory with MCP's `cwd` or the CLI's `--cwd`. If omitted, the Lead's `HERDR_TARGET_DIR` is used. Sending fails if no target directory is available. The Worker's actual directory must resolve to exactly the same path as the target directory.
-
-Skill content is sent only with the current task, which instructs the Worker to run as a single Agent. When reusing a Worker or assigning coverage, choose the skill for that round. Omitting `skill` sends the task as written. `spawn --dry-run`, MCP spawn results with a skill, and send results with a skill return `subagent_lockout`. `disabled` means the corresponding launch arguments were detected, and `unverified` means the arguments did not establish that sub-agents are disabled. The actual CLI enforces the restriction at runtime. Configure the tier's `args` in the local `~/.config/herdr-lead/workers.json` if needed.
-
-- Codex uses `-c features.multi_agent=false -c features.multi_agent_v2=false`.
-- Claude Code uses `--disable-slash-commands --disallowedTools Agent,Task,Workflow`.
-- Antigravity's interactive sub-agent restriction arguments are unverified. Use the default `agy` session and its standard 1× quota path with `--agent` disabled.
-
-## CLI support tiers
-
-| Tier | Worker CLI | Supported use |
+| Field | Required | Purpose |
 | --- | --- | --- |
-| Tier 1 · Preferred for end-to-end work | Codex | Preferred for unattended local development and read-only review. Write and review roles use the respective sandboxes described above, and tests must access only authorized resources. |
-| Tier 2 · Conditional support | Antigravity, Claude Code | For write and review roles, agy receives `--mode accept-edits` / `--mode plan`, and claude receives `--permission-mode acceptEdits` / `--permission-mode plan`. agy uses its default Agent with `--agent` disabled. Actual access and approvals for edit and plan modes depend on the client version and host policy. Prompts can still appear. |
-| Tier 3 · Manual setup | OpenCode, Cursor, Hermes, Qoder | Launch entries are configurable. Verify rule loading, write access, completion status, and output collection before deciding which tasks to assign. |
+| `requiresWrite` | Yes | When `true`, dispatch hard-blocks read-only panes and requires `audience: "worker"` (use for TDD or code-editing skills). |
+| `audience` | Yes | `"worker"`, `"lead"`, or `"both"`. |
+| `clis` | Yes | Non-empty list of distinct supported CLIs (subset of `["codex", "claude", "agy"]`). |
+| `when` | Recommended | **Most important field**—the Lead reads this description to pick the right skill for each turn (when provided, must be non-whitespace with no NUL bytes). |
+| `sha256` | Optional | 64-char lowercase SHA-256 of `SKILL.md` (via `shasum -a 256`) to verify file integrity before dispatch. |
 
-## Optional stronger isolation
+#### Step 3: Validate and Use Immediately
 
-| Level | When to use it |
-| --- | --- |
-| Level 1 · Local sandbox (default) | Trusted local projects can use the role-based sandbox directly. Use separate worktrees for parallel changes. Worktrees still share Git metadata. |
-| Level 2 · Local container or separate OS account | To isolate user directories, credentials, or dependencies, place Workers in Docker or a dedicated account and grant only the task directory and required test resources. |
-| Level 3 · Remote execution | Register an SSH-reachable worker host with `hc machine add`. Configure the remote repository, Worker CLI, and permissions separately, and verify task ownership on the remote host before use. |
+```sh
+herdr-lead skills --json
+```
+
+If validation passes, it is **live immediately—no restart required**:
+- **Automatic dispatch**: the Lead sees your skills via `herdr_list_workers` and attaches them based on `when`.
+- **Manual test inside a Herdr Lead terminal**:
+  ```sh
+  herdr-lead spawn --duty reviewer --skill code-review --task "Review recent changes" --dry-run
+  # To test send, replace <terminal> with an existing idle/done managed Worker in the same project dir (e.g. t3k):
+  herdr-lead send <terminal> "Re-review the fix" --skill code-review
+  ```
+  (From a regular terminal outside Herdr, pass `--space <space-id> --tab <tab-id>` to `spawn --dry-run`, or `--lead <lead-id> --cwd <project-dir>` to `send --skill`.)
+
+> **Quick constraints to keep in mind**:
+> - Skill IDs must be 1–32 lowercase letters, digits, `-`, or `_`, starting with a letter or digit.
+> - Both `skills.json` and each `SKILL.md` must be regular files (no symlinks) up to 65,536 bytes (64 KB) each.
+> - `~/.config/herdr-lead/skills/<id>/` must contain **only** `SKILL.md` (valid UTF-8, non-empty after trimming whitespace, no NUL bytes).
+> - For **Lead-side** habits or personal workflows, edit `~/.config/herdr-lead/workspace/AGENTS.md` (or add files to whatever workspace skill directory your chosen Lead CLI discovers, such as `workspace/.agents/skills/` for `agy`). Those are separate from `skills.json` and are preserved on upgrade.
+
+---
+
+## Command Cheat Sheet
+
+| Task | Command | Description |
+| --- | --- | --- |
+| Install / Upgrade | `./bin/herdr-lead.mjs install [--dry-run] [--agents a,b\|--all] [--bin-dir <dir>]` | Set up or update workspace, menu entries, MCP, and Team Board |
+| Launch Lead | `herdr-lead <agent-key> [--target <dir>] [--dry-run] [-- <cli-args>]` | Start a Lead for the current or target project |
+| Inspect Setup | `herdr-lead list` / `herdr-lead workers` / `herdr-lead skills --json` | Inspect Lead entries, Worker tiers, and local trusted skills |
+| Team Roster | `herdr-lead team init` / `herdr-lead team --json` | Initialize or inspect `.herdr/team.json` |
+| Tidy Splits | `herdr-lead rebalance` | Rebalance the Lead and Worker panes in the current Tab |
+| CLI Fallback | `herdr-lead spawn` / `wait` / `read` / `send` / `interrupt` | Direct CLI equivalents when MCP is unavailable (`--help` for flags) |
+| Uninstall | `herdr-lead uninstall [--dry-run] [--bin-dir <dir>]` | Remove symlink, MCP registration, and unmodified managed Mods |
+
+> Before installation (or if `~/.local/bin` is not on `PATH`), run `./bin/herdr-lead.mjs` from the cloned repository with the exact same arguments.
+
+---
 
 ## Upgrade and Uninstall
 
-To upgrade, run the following in the original clone. Reuse the options from your first installation, such as `--bin-dir`, `--agents` or `--all`, and `--no-agy-global-mcp`. Installation preserves personal configuration and workspace rules and automatically updates managed Mod files whose contents are unchanged.
+**Upgrade**: Pull the latest commits and re-run `install`. Pass the same `--bin-dir`, `--agents` / `--all`, or `--no-agy-global-mcp` flags you used on first install. Your custom configs and workspace rules stay intact while unmodified managed Mod files update automatically:
 
 ```sh
 git pull
 ./bin/herdr-lead.mjs install
 ```
 
-If you installed with `--bin-dir`, pass the same `--bin-dir` when previewing and performing uninstallation.
+**Uninstall**: If you used a custom `--bin-dir`, pass the same `--bin-dir` here. Uninstall checks SHA-256 manifests so user-edited files are never deleted:
 
 ```sh
 herdr-lead uninstall --dry-run
 herdr-lead uninstall
 ```
 
-Uninstallation removes Mod files in the current deployment that still match the installation record and any Mod subdirectories made empty by that cleanup. It preserves files you added or modified. Installation and uninstallation share a lock for each configuration directory. If another installation or uninstallation is running, wait for it to finish and try again.
+---
 
-Before installation or when the command is unavailable on PATH, run `./bin/herdr-lead.mjs` from the clone with the same arguments.
+## Technical Reference & Advanced Details
+
+<details>
+<summary>Expand: Local MCP wiring, split layouts, CLI support tiers, subagent lockout, and stronger isolation</summary>
+
+### 1. Local MCP Wiring by Lead CLI
+
+`herdr-lead mcp` is a local stdio MCP server that **only exposes tools when `HERDR_ROLE=lead` is set**. Regular sessions or Workers receive an empty tool list and rejected calls (`--allow-non-lead` is for explicit debugging only). All 7 tools (`herdr_get_lead_context`, `herdr_list_workers`, `herdr_spawn_worker`, `herdr_wait_workers`, `herdr_read_worker`, `herdr_send_worker`, `herdr_interrupt_worker`) are scoped strictly to the Lead's current Space.
+
+| Lead CLI | How MCP Connects |
+| --- | --- |
+| Antigravity (`agy`) | When `agy` is selected, `install` merges `herdr-lead` into `~/.gemini/config/mcp_config.json` (7 tools set `eager: true`, `timeoutSeconds: 600`) while staying on the standard `agy` 1× quota session (`--agent` is disallowed). Pass `--no-agy-global-mcp` to keep MCP workspace-local in `.agents/mcp_config.json`. Resume sessions with `herdr-lead agy --target <dir> -- --resume <id>`. |
+| Claude Code (`claude`) | Automatically reads `.mcp.json` in the Lead workspace root and loads the same rules via a one-line `@AGENTS.md`. |
+| Codex (`codex`) | Passes inline `-c` MCP settings per Lead session (`tool_timeout_sec=600`) without touching `~/.codex/config.toml`; Codex Workers do not inherit it. Runs in the Lead workspace with `--no-daemon -s workspace-write` (leaving the target project read-only unless explicitly widened); use `herdr-lead codex -- -s read-only` for a fully read-only Lead. |
+
+Inside a Herdr terminal (`HC_TERMINAL_ID`), the launcher tags `herdr.role=lead`, `herdr.lead_agent`, `herdr.lead_cli`, `herdr.lead_target`, and a unique `herdr.lead_session` (plus `herdr.lead_model` when a model is explicitly configured or passed), verifying ownership before restoring or clearing labels on exit.
+
+### 2. Automatic Same-Tab Split Layout
+
+In default `pane` placement, spawning a Worker automatically rebalances the active Tab while keeping keyboard focus unchanged:
+- **2 panes**: Lead on the left, Worker on the right (50/50);
+- **3 panes**: Lead on the left half, two Workers stacked on the right half;
+- **4 panes**: 2×2 grid with Lead at top-left;
+- **5+ panes**: Lead anchored at top-left, remaining panes arranged in balanced rows (5: 2+3, 6: 2×3, 9: 3×3).
+
+### 3. CLI Support Tiers & Subagent Lockout
+
+| Tier | Worker CLI | Scope |
+| --- | --- | --- |
+| Tier 1 · Full Loop | Codex | Preferred for unattended local development and read-only reviews; auto-injects `-s workspace-write` / `-s read-only` and `-a never`. |
+| Tier 2 · Conditional | Antigravity, Claude Code | Auto-injects `--mode accept-edits` / `--mode plan` (`agy`) and `--permission-mode acceptEdits` / `--permission-mode plan` (`claude`); runtime approval prompts still depend on client policies. |
+| Tier 3 · Manual | OpenCode, Cursor, Hermes, Qoder | Configure a tier in `~/.config/herdr-lead/workers.json` for Worker use; to add a Lead menu entry, copy the closest item in `agents.json` and preview with `./bin/herdr-lead.mjs install --agents <key> --dry-run`. |
+
+Bundled Worker tiers leave `args` empty by default, and skill-backed turns automatically prepend a single-agent instruction. To enforce subagent lockout at runtime (so `subagent_lockout` reports `disabled`), add these flags to tier `args` in `~/.config/herdr-lead/workers.json`:
+- **Codex**: `-c features.multi_agent=false -c features.multi_agent_v2=false`
+- **Claude Code**: `--disable-slash-commands --disallowedTools Agent,Task,Workflow`
+- **Antigravity**: keep default `agy` session and do not pass `--agent` (interactive lockout cannot yet be verified from launch flags, so it reports `unverified`)
+
+### 4. Bundled Mod Sync & `HERDR_APP_HOME`
+
+`herdr-lead install` syncs bundled `mods/` to `~/.config/herdr-app/mods/`, skipping `RECIPE.md`, `preview.png`, `.DS_Store`, and private top-level `assets/` directories inside each Mod. Managed SHA-256 hashes are tracked per resolved deployment path in `~/.config/herdr-lead/installed-mods.json` (allowing independent updates/uninstalls across `HERDR_APP_HOME` targets; pass `--force` to overwrite colliding files).
+
+### 5. Optional Stronger Isolation
+
+- **Level 1 · Local Sandbox (default)**: role sandboxes on trusted local repos; pair with Git worktrees for parallel branches.
+- **Level 2 · Container or Separate OS User**: run Workers inside Docker or a dedicated account mounting only the project directory.
+- **Level 3 · Remote Execution**: register SSH hosts with `hc machine add` and drive remote terminals directly through `hc` (the local Lead MCP server enforces `localOnly` and scopes exclusively to local terminals in the current Space).
+
+</details>
+
+---
 
 ## License
 
