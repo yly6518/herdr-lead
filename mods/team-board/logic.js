@@ -235,15 +235,85 @@ function legacyLaunch(t, platform) {
 
 const reportedStates = new Set(["working", "blocked", "error", "done", "idle", "spawning"]);
 
-function terminalNode(t, agent, pane, tabSize, launcherKey, platform) {
+export const DONE_HOLD_MS = 180_000;
+
+export class CompletionTracker {
+  #entries = new Map();
+
+  constructor({ holdMs = DONE_HOLD_MS } = {}) {
+    this.holdMs = holdMs;
+  }
+
+  prune(liveAddresses) {
+    const live = new Set(liveAddresses);
+    for (const address of this.#entries.keys()) {
+      if (!live.has(address)) this.#entries.delete(address);
+    }
+  }
+
+  acknowledge(address, turn) {
+    const entry = this.#entries.get(address) ?? {};
+    entry.doneUntil = null;
+    entry.settledTurn = Number.isSafeInteger(turn) ? turn : "no-turn";
+    entry.acknowledgedByClick = true;
+    this.#entries.set(address, entry);
+  }
+
+  observe(address, { baseState, coreState, nativeDone, turn }, now) {
+    const previous = this.#entries.get(address);
+    const advanced = turn != null && previous?.lastTurn != null && turn > previous.lastTurn;
+    const entry = { ...previous, lastBase: baseState, lastTurn: turn };
+    this.#entries.set(address, entry);
+    const active = baseState !== "idle" && baseState !== "done";
+    if (active || advanced) {
+      entry.settledTurn = null;
+      entry.acknowledgedByClick = false;
+    }
+    if (active) {
+      entry.doneUntil = null;
+      return { state: baseState, expiresAt: null };
+    }
+
+    const turnKey = turn ?? "no-turn";
+    const settled = entry.settledTurn === turnKey;
+    const idle = { state: "idle", expiresAt: null };
+    if (baseState === "done" && nativeDone) {
+      if (settled && entry.acknowledgedByClick) return idle;
+      // Keep the fallback deadline for when the host reports idle again.
+      if (advanced || entry.doneUntil == null) entry.doneUntil = now + this.holdMs;
+      return { state: "done", expiresAt: null };
+    }
+    if (settled) {
+      entry.doneUntil = null;
+      return idle;
+    }
+
+    const completed = previous?.lastBase === "working" || (!previous && coreState === "done") ||
+      (baseState === "done" && previous?.lastBase !== "done");
+    if (advanced || (completed && entry.doneUntil == null)) entry.doneUntil = now + this.holdMs;
+    if (entry.doneUntil == null) return idle;
+    if (now < entry.doneUntil) return { state: "done", expiresAt: entry.doneUntil };
+
+    entry.doneUntil = null;
+    entry.settledTurn = turnKey;
+    return idle;
+  }
+}
+
+function terminalStates(t, agent) {
+  const coreState = [t.status?.state, t.status, t.report?.state].find(value => reportedStates.has(value));
+  const baseState = t.state === "error" ? "error" :
+    [agent?.status, coreState, t.state].find(value => reportedStates.has(value)) ?? "spawning";
+  return { baseState, coreState, nativeDone: agent?.status === "done", turn: Number.isSafeInteger(t.turn) ? t.turn : null };
+}
+
+function terminalNode(t, agent, { pane, tabSize, launcherKey, platform, state, turn }) {
   const identity = agentIdentity(t, agent, launcherKey, platform);
   const character = modelIdentity(t, agent, identity, platform);
-  const reports = [agent?.status, t.status?.state, t.status, t.report?.state, t.state];
-  const state = t.state === "error" ? "error" : reports.find(value => reportedStates.has(value)) ?? "spawning";
   return {
     address: t.address, pane: pane?.pane ?? null, tab: pane?.tab ?? t.labels["herdr.tab"] ?? null,
     placement: pane ? (tabSize > 1 ? "pane" : "tab") : "peek",
-    state, expression: expression(state), identity, modelIdentity: character,
+    state, turn, expression: expression(state), identity, modelIdentity: character,
     model: character.model, avatar: avatarPath(character.key, state),
   };
 }
@@ -418,7 +488,8 @@ export function projectContext({ space, terminals = [], panes = [], platform: wi
 }
 
 export function buildTeamBoardModel(input, context = projectContext(input)) {
-  const {space, agents = [], panes = [], teamConfig, workersConfig} = input;
+  const {space, terminals = [], agents = [], panes = [], teamConfig, workersConfig, completionTracker, now = Date.now()} = input;
+  completionTracker?.prune(terminals.filter(t => t.address && t.state !== "finished").map(t => t.address));
   const {live, leadTerminal, launch, activeCwd, targetCwd, platform} = context;
   const agentByAddress = new Map(agents.map(a => [a.address, a]));
   const paneByAddress = new Map(panes.map(p => [p.terminal, p]));
@@ -427,9 +498,19 @@ export function buildTeamBoardModel(input, context = projectContext(input)) {
   for (const tab of space?.tabs ?? []) {
     if (tab.panes != null) tabSizes.set(tab.id, tab.panes);
   }
+  let nextDoneExpiry = null;
   const node = t => {
+    const agent = agentByAddress.get(t.address);
     const pane = paneByAddress.get(t.address);
-    return terminalNode(t, agentByAddress.get(t.address), pane, tabSizes.get(pane?.tab), t === leadTerminal && launch?.key, platform);
+    const states = terminalStates(t, agent);
+    const completion = completionTracker?.observe(t.address, states, now);
+    if (completion?.expiresAt != null) {
+      nextDoneExpiry = Math.min(nextDoneExpiry ?? Infinity, completion.expiresAt);
+    }
+    return terminalNode(t, agent, {
+      pane, tabSize: tabSizes.get(pane?.tab), launcherKey: t === leadTerminal && launch?.key, platform,
+      state: completion?.state ?? states.baseState, turn: states.turn,
+    });
   };
   const lead = leadTerminal ? {
     ...node(leadTerminal),
@@ -460,7 +541,8 @@ export function buildTeamBoardModel(input, context = projectContext(input)) {
   if (lead) counts[lead.expression]++;
   for (const w of workers) counts[w.expression]++;
   return {
-    space, lead, activeCwd, targetCwd, teamRoot, teamId, counts, otherTeamWorkers, stage: pipeline(lead, workers, counts),
+    space, lead, activeCwd, targetCwd, teamRoot, teamId, counts, otherTeamWorkers, nextDoneExpiry,
+    stage: pipeline(lead, workers, counts),
     liveWorkers: workers.length + otherTeamWorkers.length, maxWorkers: positive(teamConfig?.maxWorkers, 4),
     duties: dutyRoster(teamConfig, workersConfig, workers, target), adhocWorkers: workers.filter(w => !w.duty),
   };

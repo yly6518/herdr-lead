@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { readdirSync, readFileSync } from "node:fs";
+import * as nodeModule from "node:module";
 import { join, posix, win32 } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
@@ -195,6 +197,347 @@ function worker(address, duty, status, extra = {}) {
   if (duty) labels["herdr.worker_duty"] = duty;
   return terminal(address, labels, { status, cwd: space.folder });
 }
+
+function trackedWorker(holdMs) {
+  const completionTracker = new board.CompletionTracker({ holdMs });
+  function observe(now, status, turn, agentStatus) {
+    const agents = agentStatus === undefined ? [] : [{ address: "worker", status: agentStatus }];
+    const result = model([{ ...worker("worker", null, status), turn }], { completionTracker, now, agents });
+    return [result.adhocWorkers[0].state, result.nextDoneExpiry];
+  }
+  return { observe, completionTracker };
+}
+
+test("completion tracker leaves initial idle alone and holds a working-to-idle transition for three minutes", () => {
+  assert.equal(board.DONE_HOLD_MS, 180_000);
+  const { observe } = trackedWorker();
+  assert.deepEqual(observe(0, "idle"), ["idle", null]);
+  assert.deepEqual(observe(10, "working"), ["working", null]);
+  const expiry = 20 + board.DONE_HOLD_MS;
+  assert.deepEqual(observe(20, "idle"), ["done", expiry]);
+  assert.deepEqual(observe(expiry - 1, "idle"), ["done", expiry]);
+  assert.deepEqual(observe(expiry, "idle"), ["idle", null]);
+  assert.deepEqual(observe(expiry + 1, "idle"), ["idle", null]);
+});
+
+test("completion tracker uses a native DONE to bridge a subsequent idle report without extending the deadline", () => {
+  const { observe } = trackedWorker();
+  assert.deepEqual(observe(0, "working", 1, "working"), ["working", null]);
+  assert.deepEqual(observe(1_000, "done", 1, "done"), ["done", null]);
+  const expiry = 1_000 + board.DONE_HOLD_MS;
+  assert.deepEqual(observe(10_000, "done", 1, "idle"), ["done", expiry]);
+  assert.deepEqual(observe(expiry, "done", 1, "idle"), ["idle", null]);
+});
+
+test("completion tracker refreshes the idle deadline when a new native DONE skips working", () => {
+  const { observe } = trackedWorker();
+  assert.deepEqual(observe(0, "done", 1, "done"), ["done", null]);
+  assert.deepEqual(observe(200_000, "done", 2, "done"), ["done", null]);
+  assert.deepEqual(observe(200_001, "idle", 2, "idle"), ["done", 380_000]);
+  assert.deepEqual(observe(380_000, "idle", 2, "idle"), ["idle", null]);
+});
+
+test("completion tracker expires core-only DONE in Peek and settles the turn on expiry or click", () => {
+  const completionTracker = new board.CompletionTracker();
+  const peek = { ...worker("peek", null, "done"), turn: 3 };
+  const expiry = board.DONE_HOLD_MS;
+  const snapshot = (now, terminal = peek) => model([terminal], { completionTracker, now });
+  const initial = snapshot(0);
+  assert.equal(initial.adhocWorkers[0].placement, "peek");
+  assert.equal(initial.adhocWorkers[0].state, "done");
+  assert.equal(initial.nextDoneExpiry, expiry);
+  assert.equal(snapshot(expiry - 1).nextDoneExpiry, expiry);
+  for (const now of [expiry, expiry + 1]) {
+    const result = snapshot(now);
+    assert.equal(result.adhocWorkers[0].state, "idle");
+    assert.equal(result.nextDoneExpiry, null);
+  }
+
+  const nextTurn = { ...peek, turn: 4 };
+  assert.equal(snapshot(expiry + 2, nextTurn).nextDoneExpiry, 2 * expiry + 2);
+  completionTracker.acknowledge("peek", 4);
+  const clicked = snapshot(expiry + 3, nextTurn);
+  assert.equal(clicked.adhocWorkers[0].state, "idle");
+  assert.equal(clicked.nextDoneExpiry, null);
+  assert.equal(model([peek], { now: 2 * expiry }).adhocWorkers[0].state, "done");
+});
+
+test("completion tracker catches a skipped working frame when the turn advances", () => {
+  const { observe } = trackedWorker(100);
+  assert.deepEqual(observe(0, "idle", 10), ["idle", null]);
+  assert.deepEqual(observe(5, "idle", 11), ["done", 105]);
+  assert.deepEqual(observe(6, "idle", 11), ["done", 105]);
+  assert.deepEqual(observe(105, "idle", 11), ["idle", null]);
+  assert.deepEqual(observe(110, "idle", 12), ["done", 210]);
+});
+
+test("completion tracker honors a first-load core DONE under an idle agent only once", () => {
+  const { observe } = trackedWorker(100);
+  const core = { state: "done" };
+  assert.deepEqual(observe(5, core, 7, "idle"), ["done", 105]);
+  assert.deepEqual(observe(105, core, 7, "idle"), ["idle", null]);
+  assert.deepEqual(observe(120, core, 7, "idle"), ["idle", null]);
+
+  const result = model([{ ...worker("worker", null, core), turn: Number.MAX_SAFE_INTEGER + 1 }], {
+    agents: [{ address: "worker", status: "idle" }],
+  });
+  assert.equal(result.adhocWorkers[0].state, "idle");
+  assert.equal(result.adhocWorkers[0].turn, null);
+  assert.equal(result.nextDoneExpiry, null);
+});
+
+test("completion tracker keeps native unread DONE past the hold and acknowledges only the current turn", () => {
+  const { observe, completionTracker } = trackedWorker();
+  const afterHold = board.DONE_HOLD_MS + 1;
+  assert.deepEqual(observe(0, "done", 4, "done"), ["done", null]);
+  assert.deepEqual(observe(afterHold, "done", 4, "done"), ["done", null]);
+  completionTracker.acknowledge("worker", 4);
+  assert.deepEqual(observe(afterHold, "done", 4, "done"), ["idle", null]);
+  assert.deepEqual(observe(afterHold + 1, "idle", 4), ["idle", null]);
+  assert.deepEqual(observe(afterHold + 2, "done", 4, "done"), ["idle", null]);
+  assert.deepEqual(observe(afterHold + 3, "done", 5, "done"), ["done", null]);
+});
+
+test("completion tracker clears a synthetic hold on click and resets on active states", () => {
+  const { observe, completionTracker } = trackedWorker(100);
+  assert.deepEqual(observe(0, "working"), ["working", null]);
+  assert.deepEqual(observe(1, "idle"), ["done", 101]);
+  completionTracker.acknowledge("worker", null);
+  assert.deepEqual(observe(2, "idle"), ["idle", null]);
+  assert.deepEqual(observe(3, "done"), ["idle", null]);
+  assert.deepEqual(observe(4, "working"), ["working", null]);
+  assert.deepEqual(observe(5, "idle"), ["done", 105]);
+  for (const [index, status] of ["blocked", "error", "spawning"].entries()) {
+    const now = 6 + index * 4;
+    assert.deepEqual(observe(now, status), [status, null]);
+    assert.deepEqual(observe(now + 1, "idle"), ["idle", null]);
+    observe(now + 2, "working");
+    assert.deepEqual(observe(now + 3, "idle"), ["done", now + 103]);
+  }
+});
+
+test("completion tracker prunes finished terminals across Spaces and schedules the earliest visible hold", () => {
+  const completionTracker = new board.CompletionTracker({ holdMs: 100 });
+  const lead = terminal("lead", { "herdr.role": "lead" }, { status: "done", turn: 6 });
+  const early = worker("early", "coder", "working");
+  const late = worker("late", null, "idle");
+  const foreign = worker("foreign", "coder", "working", { "herdr.team_id": "another" });
+  const idleEarly = { ...early, status: "idle" };
+  const idleForeign = { ...foreign, status: "idle" };
+  const idleLate = { ...late, status: "idle" };
+  const snapshot = (now, terminals, currentSpace = space) => model([lead, ...terminals], {
+    completionTracker, now, space: currentSpace, agents: [{ address: "lead", status: "done" }],
+  });
+
+  assert.equal(snapshot(0, [early, late, foreign]).nextDoneExpiry, null);
+  assert.equal(snapshot(10, [idleEarly, { ...late, status: "working" }, foreign]).nextDoneExpiry, 110);
+  const held = snapshot(20, [idleEarly, { ...late, status: "working" }, idleForeign]);
+  assert.equal(held.lead.turn, 6);
+  assert.equal(held.lead.state, "done");
+  assert.equal(held.otherTeamWorkers[0].state, "done");
+  assert.equal(held.nextDoneExpiry, 110);
+  assert.equal(snapshot(30, [idleEarly, idleLate, idleForeign]).nextDoneExpiry, 110);
+  assert.equal(snapshot(40, [idleEarly, idleLate, idleForeign], { ...space, id: "s2" }).nextDoneExpiry, null);
+  assert.equal(snapshot(45, [idleEarly, idleLate, idleForeign]).nextDoneExpiry, 110);
+  const finishedEarly = { ...idleEarly, state: "finished" };
+  assert.equal(snapshot(50, [finishedEarly, idleLate, idleForeign], { ...space, id: "s2" }).nextDoneExpiry, null);
+  const reused = snapshot(60, [idleEarly, idleLate, idleForeign]);
+  assert.equal(reused.duties.find(d => d.name === "coder").slots[0].state, "idle");
+  assert.equal(reused.nextDoneExpiry, 120);
+  assert.equal(snapshot(120, [idleEarly, idleLate, idleForeign]).nextDoneExpiry, 130);
+  assert.equal(snapshot(130, [idleEarly, idleLate, idleForeign]).nextDoneExpiry, null);
+});
+
+function boardHostResolver(boardUrl, hostStub) {
+  return function resolve(specifier, context, nextResolve) {
+    if (context.parentURL === boardUrl && ["gpui-kit", "gpui-base", "herdr"].includes(specifier)) {
+      return { url: hostStub, shortCircuit: true };
+    }
+    return nextResolve(specifier, context);
+  };
+}
+
+function assertBoardRendering(renderBoard, boardModel, commands) {
+  const acknowledged = [];
+  const theme = {
+    border: "border-color", idle: "idle-color", working: "working-color", done: "done-color",
+    raised: "raised-color", background: "background-color", muted: "muted-color",
+  };
+  const tree = renderBoard(boardModel, new Set(), [], theme, (node, cx) => {
+    acknowledged.push([node.address, node.turn, cx]);
+  });
+  const body = tree.nodes.find(node => node.props.id === "team-board-scroll");
+  const cardFor = address => body.nodes.find(node => node.props.id === "team-card-" + address);
+  const descendants = node => typeof node === "string" ? [] : [node, ...node.nodes.flatMap(descendants)];
+  for (const [address, cardBorder, portraitBorder, label, bg, text] of [
+    ["t1", theme.border, theme.border, "IDLE", theme.raised, theme.muted],
+    ["t2", theme.done, theme.done, "✓ DONE", theme.done, theme.background],
+    ["t3", theme.border, theme.working, "WORKING", theme.raised, theme.working],
+  ]) {
+    const card = cardFor(address);
+    const nodes = descendants(card);
+    const avatar = nodes.find(node => node.kind === "avatar");
+    const chip = nodes.find(node => node.nodes.some(child => child.nodes?.includes(label)));
+    assert.equal(card.props.border_color, cardBorder, address);
+    assert.deepEqual([avatar.props.w, avatar.props.h], [68, 68], address);
+    assert.deepEqual([avatar.props.rounded, avatar.props.border, avatar.props.border_color], [8, 2, portraitBorder], address);
+    assert.equal(avatar.props.fallback.props.text_size, 22, address);
+    assert.deepEqual([chip.props.bg, chip.props.text_color], [bg, text], label);
+    assert.equal(chip.nodes.find(child => child.nodes?.includes(label)).props.text_color, text, label);
+  }
+  let stopped = false;
+  const cx = { stop_propagation: () => { stopped = true; } };
+  cardFor("t1").props.on_click(null, cx);
+  assert.deepEqual(acknowledged, []);
+  cardFor("t2").props.on_click(null, cx);
+  const peek = descendants(cardFor("t2")).find(node => node.props.id === "team-peek-t2");
+  peek.props.on_click(null, cx);
+  assert.equal(stopped, true);
+  assert.deepEqual(acknowledged, [["t2", 4, cx], ["t2", 4, cx]]);
+  assert.deepEqual(commands, [
+    ["terminal.peek", { terminal: "t1" }],
+    ["tab.select", { id: "tab1" }], ["pane.focus", { pane: "p2" }],
+    ["terminal.peek", { terminal: "t2" }],
+  ]);
+}
+
+function assertDoneTimer(TeamBoard) {
+  const view = new TeamBoard();
+  let notifications = 0;
+  const timers = [];
+  const cx = {
+    notify: () => { notifications++; },
+    timer: { after(delay, handler) {
+      const task = { delay, handler, cancelled: false, cancel() { this.cancelled = true; } };
+      timers.push(task);
+      return task;
+    } },
+  };
+  view.scheduleDoneExpiry(100, 20, cx);
+  view.scheduleDoneExpiry(100, 25, cx);
+  assert.deepEqual(timers.map(task => task.delay), [80]);
+  view.scheduleDoneExpiry(55, 30, cx);
+  assert.equal(timers[0].cancelled, true);
+  assert.equal(timers[1].delay, 25);
+  timers[1].handler(cx);
+  assert.equal(notifications, 1);
+  assert.equal(view.doneTimer, null);
+  assert.equal(view.doneTimerDeadline, null);
+  view.scheduleDoneExpiry(65, 65, cx);
+  assert.equal(timers[2].delay, 1);
+  view.scheduleDoneExpiry(null, 65, cx);
+  assert.equal(timers[2].cancelled, true);
+  view.scheduleDoneExpiry(90, 65, cx);
+  view.close();
+  assert.equal(timers[3].cancelled, true);
+}
+
+function assertDoneContrast(renderBoard, boardModel) {
+  const findDoneChip = node => {
+    if (typeof node === "string") return null;
+    if (node.nodes.some(child => child.nodes?.includes("✓ DONE"))) return node;
+    return node.nodes.map(findDoneChip).find(Boolean);
+  };
+  for (const [theme, expected, fill = theme.done] of [
+    [{ done: "#aedbaa", background: "#101419", foreground: "#fff" }, "#000000"],
+    [{ done: "#0000ff", background: "#000000", foreground: "#ffffff" }, "#ffffff"],
+    [{ done: "#00f", background: "#fff", foreground: "#000" }, "#fff"],
+    [{ done: "#0000ffff", background: "#000000", foreground: "#ffffff" }, "#ffffff"],
+    [{ done: "#ffffff00", surface: "#000", background: "#000", foreground: "#fff" }, "#fff", "#000000"],
+  ]) {
+    const tree = renderBoard(boardModel, new Set(), [], theme);
+    const chip = findDoneChip(tree);
+    assert.equal(chip.props.text_color, expected, theme.done);
+    assert.equal(chip.props.bg, fill, theme.done);
+  }
+
+  const theme = { done: "#ffffff70", surface: "#000000", hover: "#333333", background: "#000000", foreground: "#ffffff" };
+  const tree = renderBoard(boardModel, new Set(), [], theme);
+  const body = tree.nodes.find(node => node.props.id === "team-board-scroll");
+  const card = body.nodes.find(node => node.props.id === "team-card-t2");
+  const chip = findDoneChip(card);
+  assert.deepEqual([chip.props.bg, chip.props.text_color], ["#707070", "#ffffff"]);
+  card.props.hover(card);
+  assert.equal(card.props.bg, theme.hover);
+  assert.deepEqual([chip.props.bg, chip.props.text_color], ["#707070", "#ffffff"]);
+  const channel = Number.parseInt(chip.props.bg.slice(1, 3), 16) / 255;
+  const luminance = ((channel + 0.055) / 1.055) ** 2.4;
+  const contrast = 1.05 / (luminance + 0.05);
+  assert.ok(contrast >= 4.5, "white text on the composited gray fill");
+}
+
+async function checkBoardRendering(hostStub, boardModel) {
+  // A dedicated URL keeps the stubbed module instance out of other imports of main.js.
+  const boardUrl = new URL("../mods/team-board/main.js?avatar-frame-test", import.meta.url).href;
+  if (nodeModule.registerHooks) {
+    const hooks = nodeModule.registerHooks({ resolve: boardHostResolver(boardUrl, hostStub) });
+    try {
+      const { renderBoard, default: TeamBoard } = await import(boardUrl);
+      const { commands } = await import(hostStub);
+      assertBoardRendering(renderBoard, boardModel, commands);
+      assertDoneContrast(renderBoard, boardModel);
+      assertDoneTimer(TeamBoard);
+    } finally {
+      hooks.deregister();
+    }
+    return;
+  }
+  // The asynchronous loader lives only as long as the child process.
+  const loader = `
+    export const resolve = (${boardHostResolver})(${JSON.stringify(boardUrl)}, ${JSON.stringify(hostStub)});
+  `;
+  const loaderUrl = "data:text/javascript," + encodeURIComponent(loader);
+  const child = `
+    import assert from "node:assert/strict";
+    const { renderBoard, default: TeamBoard } = await import(${JSON.stringify(boardUrl)});
+    const { commands } = await import(${JSON.stringify(hostStub)});
+    const boardModel = JSON.parse(process.argv[1]);
+    (${assertBoardRendering})(renderBoard, boardModel, commands);
+    (${assertDoneContrast})(renderBoard, boardModel);
+    (${assertDoneTimer})(TeamBoard);
+  `;
+  const args = nodeModule.register
+    ? ["--input-type=module", "--eval", `import { register } from "node:module"; register(${JSON.stringify(loaderUrl)}); ${child}`]
+    : ["--loader", loaderUrl, "--input-type=module", "--eval", child];
+  execFileSync(process.execPath, [...args, JSON.stringify(boardModel)], {
+    stdio: ["ignore", "pipe", "pipe"],
+    timeout: 10_000,
+  });
+}
+
+test("renderBoard uses 68×68 avatar frames, distinguishes DONE from IDLE and acknowledges completion", async () => {
+  const hostStub = "data:text/javascript," + encodeURIComponent(`
+    function view(kind) {
+      const node = { kind, nodes: [], props: {} };
+      const proxy = new Proxy(node, {
+        get(target, key) {
+          if (key in target) return target[key];
+          return (value) => {
+            if (key === "child") target.nodes.push(value);
+            else if (key === "children") target.nodes.push(...value);
+            else target.props[key] = value;
+            return proxy;
+          };
+        },
+      });
+      return proxy;
+    }
+    export class View {}
+    export const div = () => view("div"), h_flex = div, v_flex = div;
+    export const Avatar = { new: () => view("avatar") };
+    export const AvatarFallback = { new: () => view("fallback") };
+    export const AvatarImage = { new: () => view("image") };
+    export const commands = [];
+    export const run = (...args) => commands.push(args);
+    export const agents = null, appHome = null, checking = null, exec = null, home = null, panes = null,
+      readTextFile = null, spaces = null, terminals = null, theme = null, watchFolder = null, window = null;
+  `);
+  const lead = terminal("t1", { "herdr.role": "lead" }, { status: "idle" });
+  const done = { ...worker("t2", "coder", "done"), turn: 4 };
+  await checkBoardRendering(hostStub, model([lead, done, worker("t3", "coder", "working")], {
+    panes: [{ terminal: "t2", pane: "p2", tab: "tab1" }],
+  }));
+});
 
 test("all live workers occupy exactly one slot or ad hoc row, including overflow and retired duties", () => {
   const terminals = [
